@@ -16,6 +16,7 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -577,6 +578,12 @@ func buildProxy(target *url.URL, transport http.RoundTripper) http.Handler {
 			r.Out.Header.Set("Accept", "application/json, text/event-stream")
 			// Remove session cookies — they must not be forwarded to the upstream AWS MCP Server.
 			r.Out.Header.Del("Cookie")
+			// S5: tools/list を検出した場合（AWS_PROFILES 有効時のみ context に載る）は
+			// aws_profile schema 注入のため JSON 応答を強制する。
+			if _, ok := profileListRewriteFromContext(r.In.Context()); ok {
+				r.Out.Header.Set("Accept", "application/json")
+				r.Out.Header.Set("Accept-Encoding", "identity")
+			}
 		},
 		ModifyResponse: func(resp *http.Response) error {
 			slog.Info("upstream response",
@@ -584,6 +591,24 @@ func buildProxy(target *url.URL, transport http.RoundTripper) http.Handler {
 				"path", resp.Request.URL.Path,
 				"status", resp.StatusCode,
 			)
+			if info, ok := profileListRewriteFromContext(resp.Request.Context()); ok {
+				return rewriteToolsListResponse(resp, info)
+			}
+			if audit, ok := profileCallAuditFromContext(resp.Request.Context()); ok {
+				slog.Info("profile_call_upstream_status",
+					"event", "profile_call_upstream_status",
+					"upstream_status", resp.StatusCode,
+					"tool_name", audit.toolName,
+					"aws_profile", audit.awsProfile,
+					"account_id", audit.accountID,
+					"role_arn", audit.roleARN,
+					"role_session_name", audit.roleSessionName,
+					"user_sub", audit.userSub,
+					"user_email", audit.userEmail,
+					"jsonrpc_id", audit.jsonrpcID,
+					"mcp_session_id", audit.mcpSessionID,
+				)
+			}
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
@@ -595,6 +620,73 @@ func buildProxy(target *url.URL, transport http.RoundTripper) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		rp.ServeHTTP(newWriteDeadlineResponseWriter(w, sseWriteIdleTimeout), r)
 	})
+}
+
+// rewriteToolsListResponse は S5: tools/list 応答へ aws_profile schema を注入する。
+//   - text/event-stream 応答は無加工パススルー + warn ログ（schema 注入は UX 補助であり
+//     認可は tools/call 側で担保するため、SSE 経路を阻害しない）。
+//   - application/json 以外（例: エラー応答の text/plain 等）は無加工。
+//   - Content-Encoding: gzip の場合は gunzip → 加工 → identity で返す。
+//   - 加工不能（gunzip 失敗・inject エラー）な場合は元のボディへ復元し無加工で返す（fail-safe）。
+//   - conflict tool（上流 schema に既に aws_profile を持つ）は注入せず warn + profileSchemaConflicts に記録。
+func rewriteToolsListResponse(resp *http.Response, info profileListRewriteInfo) error {
+	contentType := resp.Header.Get("Content-Type")
+	if strings.HasPrefix(contentType, "text/event-stream") {
+		slog.Warn("tools/list response is text/event-stream; aws_profile schema injection skipped (UX aid only)")
+		return nil
+	}
+	if !strings.HasPrefix(contentType, "application/json") {
+		return nil
+	}
+
+	bodyBytes, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		return err
+	}
+	restoreOriginal := func() {
+		resp.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+		resp.ContentLength = int64(len(bodyBytes))
+		resp.Header.Set("Content-Length", fmt.Sprintf("%d", len(bodyBytes)))
+	}
+
+	raw := bodyBytes
+	wasGzip := strings.EqualFold(resp.Header.Get("Content-Encoding"), "gzip")
+	if wasGzip {
+		gr, gerr := gzip.NewReader(bytes.NewReader(bodyBytes))
+		if gerr != nil {
+			slog.Warn("tools/list response Content-Encoding: gzip but gunzip failed; skipping schema injection", "error", gerr.Error())
+			restoreOriginal()
+			return nil
+		}
+		decoded, derr := io.ReadAll(gr)
+		_ = gr.Close()
+		if derr != nil {
+			slog.Warn("tools/list response gunzip read failed; skipping schema injection", "error", derr.Error())
+			restoreOriginal()
+			return nil
+		}
+		raw = decoded
+	}
+
+	newBody, conflicts, ierr := injectAWSProfileSchema(raw, info.allowedProfiles, info.toolAllowlist)
+	if ierr != nil {
+		slog.Error("failed to inject aws_profile schema into tools/list response", "error", ierr.Error())
+		restoreOriginal()
+		return nil
+	}
+	for _, tool := range conflicts {
+		profileSchemaConflicts.Store(tool, true)
+		slog.Warn("aws_profile schema conflict: tool already defines aws_profile property; skipping injection for this tool", "tool_name", tool)
+	}
+
+	resp.Body = io.NopCloser(bytes.NewReader(newBody))
+	resp.ContentLength = int64(len(newBody))
+	resp.Header.Set("Content-Length", fmt.Sprintf("%d", len(newBody)))
+	if wasGzip {
+		resp.Header.Del("Content-Encoding")
+	}
+	return nil
 }
 
 // federatedConfig は federated モード固有の設定値をまとめる。
@@ -880,6 +972,21 @@ func main() {
 	//   - OIDC 認証（auth.Wrap）は必須。ゲートウェイへのアクセス制御は idproxy が担保する。
 	//     AWS 権限分離はランタイムロールの sts:AssumeRole 権限と allowlist で行う。
 	assumeRoleCfg := loadAssumeRoleConfig()
+
+	// aws_profile 機能（AWS_PROFILES / AWS_PROFILE_USERS / AWS_PROFILE_TOOLS）。
+	// 未設定なら Enabled=false で完全に後方互換。設定不正は起動失敗にする（fail-closed）。
+	profileCfg, perr := loadProfileConfig(os.Getenv("AWS_PROFILES"), os.Getenv("AWS_PROFILE_USERS"), os.Getenv("AWS_PROFILE_TOOLS"))
+	if perr != nil {
+		slog.Error("invalid aws_profile configuration", "error", perr.Error())
+		os.Exit(1)
+	}
+	if profileCfg.Enabled {
+		slog.Info("aws_profile feature enabled",
+			"profiles", len(profileCfg.Profiles),
+			"tool_allowlist_set", profileCfg.ToolAllowlist != nil,
+		)
+	}
+
 	stsBaseCfg, err := config.LoadDefaultConfig(ctx, config.WithRegion(mcpRegion))
 	if err != nil {
 		slog.Error("failed to load AWS config for STS client", "error", err.Error())
@@ -910,6 +1017,12 @@ func main() {
 				"remote_addr", r.RemoteAddr,
 				"iam_mode", iamMode,
 			)
+		}
+
+		// aws_profile 機能が有効なら tools/call を横取りする（IAM_MODE に関わらずランタイム credential から AssumeRole）。
+		// 対象外リクエスト（tools/list・その他・非対象 tool・GET SSE）は handled=false で従来経路へ続行する。
+		if handleProfileRequest(w, r, user, profileCfg, stsClient, target, mcpRegion, targetAWSRegion, assumeRoleCfg.maxCacheTTL) {
+			return
 		}
 
 		// federated モードでは IDToken が必須。空の場合は shared role へのフォールバックを防ぐ。
@@ -985,6 +1098,13 @@ func sweepExpiredCredsCaches(now time.Time, federatedTTL, assumeRoleTTL time.Dur
 	assumeRoleCredsCache.Range(func(k, v any) bool {
 		if e, ok := v.(*assumeRoleCacheEntry); ok && now.Sub(e.createdAt) > assumeRoleTTL {
 			assumeRoleCredsCache.Delete(k)
+		}
+		return true
+	})
+	// profile 専用キャッシュも assumeRole と同じ TTL 慣習で回収する。
+	profileCredsCache.Range(func(k, v any) bool {
+		if e, ok := v.(*profileCacheEntry); ok && now.Sub(e.createdAt) > assumeRoleTTL {
+			profileCredsCache.Delete(k)
 		}
 		return true
 	})
@@ -1393,6 +1513,224 @@ func handleAssumeRoleRequest(
 		},
 	}
 	buildProxy(target, transport).ServeHTTP(w, r)
+}
+
+// profileForbiddenMessage は「不明 profile」と「権限なし」の双方に返す共通文言。
+// 存在情報を漏らさないため意図的に区別しない（design error_model / security）。
+const profileForbiddenMessage = "invalid or unauthorized aws_profile"
+
+type jsonRPCErrorObj struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+type jsonRPCErrorResp struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Error   jsonRPCErrorObj `json:"error"`
+}
+
+// writeJSONRPCError は HTTP 200 + JSON-RPC error オブジェクトを返す（design error_model）。
+// id はリクエストの id をそのまま反映する。id 不明時は null を使う。
+func writeJSONRPCError(w http.ResponseWriter, id json.RawMessage, code int, message string) {
+	if len(id) == 0 {
+		id = json.RawMessage("null")
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(jsonRPCErrorResp{
+		JSONRPC: "2.0",
+		ID:      id,
+		Error:   jsonRPCErrorObj{Code: code, Message: message},
+	})
+}
+
+// handleProfileRequest は AWS_PROFILES 有効時に tools/call を横取りし、
+// fail-closed 判定 → 認可 → profile 専用 AssumeRole → strip → profile 専用 SigV4 transport で転送する。
+//
+// 戻り値 handled=true の場合はレスポンス送信済み（呼び出し元は return する）。
+// handled=false の場合は従来経路（federated / injectMetaAWSRegion + proxy）で処理を続行する。
+//
+// trust_model: profile の AssumeRole は IAM_MODE に関わらず常にランタイム credential（stsClient）から実行する。
+// GET SSE / 空ボディ / 非 POST は横取りせず従来経路へ渡す（session_model）。
+func handleProfileRequest(
+	w http.ResponseWriter,
+	r *http.Request,
+	user *idproxy.User,
+	cfg profileConfig,
+	stsClient stscreds.AssumeRoleAPIClient,
+	target *url.URL,
+	mcpRegion string,
+	targetAWSRegion string,
+	maxCacheTTL time.Duration,
+) bool {
+	if !cfg.Enabled {
+		return false
+	}
+	// GET SSE ストリーム等はボディを持たず profile credential を持たない（既定経路のまま）。
+	if r.Method != http.MethodPost || r.Body == nil || r.Body == http.NoBody {
+		return false
+	}
+
+	body, err := io.ReadAll(r.Body)
+	_ = r.Body.Close()
+	if err != nil {
+		// fail-closed: 読み取り失敗（サイズ超過含む）は既定 transport へ流さない。
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return true
+	}
+	// 従来経路へ渡す場合に備えてボディを復元する。
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	if len(body) == 0 {
+		return false
+	}
+
+	res := parseMCPRequest(body, true)
+	switch res.Verdict {
+	case verdictReject:
+		// parse 不能で id 不明なら HTTP 400、それ以外は JSON-RPC error（-32600）。
+		if len(res.ID) == 0 {
+			http.Error(w, "bad request", http.StatusBadRequest)
+		} else {
+			writeJSONRPCError(w, res.ID, -32600, res.Reason)
+		}
+		return true
+	case verdictToolsCall:
+		if !isProfileTargetTool(cfg, res.Tool) {
+			// allowlist 外 tool / schema conflict tool は aws_profile 不要で従来経路。
+			return false
+		}
+		sub, email := "", ""
+		if user != nil {
+			sub = user.Subject
+			email = user.Email
+		}
+
+		if !res.HasProfile || strings.TrimSpace(res.Profile) == "" {
+			allowed := allowedProfilesForUser(cfg, sub, email)
+			slog.Warn("profile_call_denied",
+				"event", "profile_call_denied",
+				"reason", "aws_profile not specified",
+				"tool_name", res.Tool,
+				"user_sub", sub,
+				"user_email", email,
+			)
+			writeJSONRPCError(w, res.ID, -32602,
+				fmt.Sprintf("aws_profile is required for this tool; available profiles: [%s]", strings.Join(allowed, ", ")))
+			return true
+		}
+
+		def, aerr := authorizeProfile(cfg, sub, email, res.Profile)
+		if aerr != nil {
+			// 不明 profile と権限なしは同一文言（存在情報を漏らさない）。
+			slog.Warn("profile_call_denied",
+				"event", "profile_call_denied",
+				"reason", "unknown or forbidden profile",
+				"tool_name", res.Tool,
+				"user_sub", sub,
+				"user_email", email,
+			)
+			writeJSONRPCError(w, res.ID, -32602, profileForbiddenMessage)
+			return true
+		}
+
+		creds, sessionName, gerr := getProfileCredentials(r.Context(), stsClient, def, sub, email, maxCacheTTL)
+		if gerr == nil {
+			// STS は Retrieve() 時に実際に呼ばれる。事前取得で AssumeRole エラーをここで検知する。
+			_, gerr = creds.Retrieve(r.Context())
+		}
+		if gerr != nil {
+			slog.Error("profile_assume_role_failed",
+				"event", "profile_assume_role_failed",
+				"reason", gerr.Error(),
+				"tool_name", res.Tool,
+				"account_id", def.AccountID,
+				"role_arn", def.RoleARN,
+				"user_sub", sub,
+				"user_email", email,
+			)
+			writeJSONRPCError(w, res.ID, -32000, "failed to assume profile role")
+			return true
+		}
+
+		// aws_profile を arguments から削除してから転送する（クライアント入力を上流へ渡さない）。
+		newBody, serr := stripAWSProfile(body)
+		if serr != nil {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return true
+		}
+		r.Body = io.NopCloser(bytes.NewReader(newBody))
+		r.ContentLength = int64(len(newBody))
+
+		r2, ok := injectMetaAWSRegion(r, targetAWSRegion)
+		if !ok {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return true
+		}
+
+		mcpSessionID := r.Header.Get("Mcp-Session-Id")
+		jsonrpcID := string(bytesTrimSpace(res.ID))
+
+		// 転送受理を記録する。「tool 実行成功」ではなく、認可・AssumeRole・strip を経て
+		// 上流へ転送したことのみを表す（上流の実行結果は upstream_status として別途記録する）。
+		slog.Info("profile_call_accepted",
+			"event", "profile_call_accepted",
+			"tool_name", res.Tool,
+			"aws_profile", res.Profile,
+			"account_id", def.AccountID,
+			"role_arn", def.RoleARN,
+			"role_session_name", sessionName,
+			"user_sub", sub,
+			"user_email", email,
+			"jsonrpc_id", jsonrpcID,
+			"mcp_session_id", mcpSessionID,
+		)
+
+		// ModifyResponse（upstream_status ログ）で使うため監査情報を context に載せる。
+		auditInfo := profileCallAuditInfo{
+			userSub:         sub,
+			userEmail:       email,
+			awsProfile:      res.Profile,
+			accountID:       def.AccountID,
+			roleARN:         def.RoleARN,
+			toolName:        res.Tool,
+			jsonrpcID:       jsonrpcID,
+			mcpSessionID:    mcpSessionID,
+			roleSessionName: sessionName,
+		}
+		r2 = r2.WithContext(contextWithProfileCallAudit(r2.Context(), auditInfo))
+
+		// profile 専用の SigV4 transport を組み立てる（handleAssumeRoleRequest と同パターン）。
+		transport := &sigV4RoundTripper{
+			base:    sigV4HTTPTransport,
+			signer:  v4.NewSigner(),
+			region:  mcpRegion,
+			service: awsMCPService,
+			getCreds: func(ctx context.Context) (aws.Credentials, error) {
+				return creds.Retrieve(ctx)
+			},
+		}
+		buildProxy(target, transport).ServeHTTP(w, r2)
+		return true
+	case verdictToolsList:
+		// tools/list は横取りせず従来経路へ渡すが、S5（buildProxy の Rewrite/ModifyResponse）が
+		// 応答へ aws_profile schema を注入できるよう、ユーザーの許可 profile 一覧と
+		// tool allowlist を context 経由で渡す。
+		sub, email := "", ""
+		if user != nil {
+			sub = user.Subject
+			email = user.Email
+		}
+		info := profileListRewriteInfo{
+			allowedProfiles: allowedProfilesForUser(cfg, sub, email),
+			toolAllowlist:   cfg.ToolAllowlist,
+		}
+		*r = *r.WithContext(contextWithProfileListRewrite(r.Context(), info))
+		return false
+	default:
+		// その他の正常 JSON-RPC（initialize, notifications 等）は従来経路。
+		return false
+	}
 }
 
 // splitCSV splits a comma-separated string into a trimmed slice, returning nil for empty input.
