@@ -1,3 +1,4 @@
 aws-mcp-gateway
 dist/
 *.test
+.claude/handover/
