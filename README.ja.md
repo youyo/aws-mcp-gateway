@@ -651,9 +651,56 @@ aws-mcp-gateway
 }
 ```
 
+## アカウント切替: `aws_profile`（推奨）
+
+単一の MCP クライアント接続から複数の AWS アカウント/ロールを切り替える推奨方式は、`AWS_PROFILES` を設定して有効化する `aws_profile` 引数方式です。下記のパスベース AssumeRole ルーティングと比較して、接続全体を URL パスで単一アカウント/ロールに固定するのではなく、tool call 単位で複数アカウントを呼び分けられ、ゲートウェイ側でユーザー単位の認可を強制できます。
+
+これは **opt-in** 機能です。`AWS_PROFILES` を設定すると、対象 tool（後述の `AWS_PROFILE_TOOLS`）の呼び出しで `aws_profile` が **必須**引数になります。未対応のまま呼び出す既存クライアントはエラーになるため、更新してから有効化してください。`AWS_PROFILES` を未設定にしておけば挙動は一切変わりません（完全な後方互換）。
+
+### 動作の仕組み
+
+1. 管理者が名前付き profile（`AWS_PROFILES`）と、どのユーザーがどの profile を使えるか（`AWS_PROFILE_USERS`）を定義する。
+2. `tools/list` 応答では、対象 tool の `inputSchema` に `aws_profile` の enum property が注入される（クライアント向けの UX 補助であり、これ自体は認可境界ではない）。
+3. `tools/call` では、ゲートウェイが `arguments` から `aws_profile` を取り出し、`AWS_PROFILE_USERS` に基づき呼び出し元を認可し、その profile の `role_arn` に対して STS `AssumeRole` を実行し（`IAM_MODE` に関わらず常にゲートウェイ自身のランタイム認証情報から実行）、`arguments` から `aws_profile` を削除してから、AssumeRole で取得した認証情報で署名して転送する。
+
+### 環境変数
+
+| 変数 | 説明 |
+|------|------|
+| `AWS_PROFILES` | JSON オブジェクト。profile 名 → `{"role_arn": "...", "account_id": "...", "external_id"?: "...", "description"?: "..."}`。設定すると機能が有効になる。`role_arn` は厳密な IAM Role ARN（`arn:<partition>:iam::<12桁account>:role/<path>`）である必要があり、その account が `account_id` と一致しない場合はゲートウェイが起動失敗する。 |
+| `AWS_PROFILE_USERS` | JSON オブジェクト。キー → 許可 profile 名リスト。キーは `"sub:<subject>"`、平文 email（大文字小文字を区別せず比較）、または未マッチ時の既定値としての `"*"` のいずれか。`sub:` キーは email キーより優先され、`sub:` または email の個別指定を持つユーザーには `"*"` のリストはマージされない。ここで参照する profile 名は `AWS_PROFILES` に存在しなければならず、存在しない場合はゲートウェイが起動失敗する。マッチしないユーザーは許可 profile ゼロ（deny by default）。 |
+| `AWS_PROFILE_TOOLS` | カンマ区切りの tool 名 allowlist。この tool のみが `aws_profile` の schema 注入・必須化の対象になる。未設定時は全 tool が対象。 |
+
+例:
+
+```json
+{
+  "dev": {"role_arn": "arn:aws:iam::111111111111:role/McpDev", "account_id": "111111111111"},
+  "prod": {"role_arn": "arn:aws:iam::222222222222:role/McpProd", "account_id": "222222222222", "external_id": "shared-secret"}
+}
+```
+
+```json
+{
+  "sub:1234567890": ["prod"],
+  "alice@example.com": ["dev"],
+  "*": []
+}
+```
+
+### エラーと動作上の注意
+
+- エラーは HTTP 200 上の JSON-RPC error として返る（profile 未指定・不明・権限なしは `-32602`、AssumeRole 失敗は `-32000`）。不明 profile と権限なしは**同一のエラー文言**を返す（profile の存在情報をクライアントに漏らさないため）。
+- `AWS_PROFILES` が有効な場合、`tasks/*` メソッドは明示的に拒否される（profile credential と非同期タスクの binding は未対応）。
+- GET SSE ストリームは `aws_profile` credential を一切保持しない。対象は POST の `tools/call` 単位のみ。profile を `Mcp-Session-Id` に紐付けてセッション単位で固定する拡張は将来的な検討事項であり、現時点では未実装。
+- 認可はゲートウェイ手前の認証層（[セキュリティ考慮事項](#セキュリティ考慮事項)参照）が検証済みの呼び出し元 identity（email/sub）に基づいて判定される。ゲートウェイ自身が identity を再検証するわけではない。
+- 監査ログには `profile_call_accepted` / `profile_call_denied` / `profile_assume_role_failed` / `profile_call_upstream_status` の各イベントが記録される（[監査トレーサビリティ](#監査トレーサビリティ)参照）。
+
+信頼モデル・fail-closed 仕様・キャッシュ等の詳細設計は [`docs/specs/aws-profile-ux-spec.md`](docs/specs/aws-profile-ux-spec.md) を参照。
+
 ## マルチアカウント AssumeRole ルーティング
 
-ゲートウェイはパスベースの AssumeRole による複数 AWS アカウントへのルーティングをサポートします:
+パスベースの AssumeRole ルーティングは後方互換のため、また接続単位で URL レベルのアカウント/ロール固定を好むユースケースのために引き続きサポートされます。ゲートウェイはパスベースの AssumeRole による複数 AWS アカウントへのルーティングをサポートします:
 
 ```
 /mcp/assumerole/accounts/{account_id}/rolename/{role_name}

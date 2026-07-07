@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -9,6 +11,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -2055,11 +2058,11 @@ func TestGetAssumeRoleCredentials_CacheKey_EmailDoesNotAffectKey(t *testing.T) {
 // 合計 64 文字以内に収まりつつサフィックスが保護されることを確認する。
 func TestBuildSessionName(t *testing.T) {
 	tests := []struct {
-		name     string
-		prefix   string
-		id       string
-		suffix   string
-		wantLen  int
+		name       string
+		prefix     string
+		id         string
+		suffix     string
+		wantLen    int
 		wantSuffix string
 	}{
 		{
@@ -2834,5 +2837,469 @@ func TestInjectMetaAWSRegion_ContentTypeGuard(t *testing.T) {
 				t.Logf("✓ AWS_REGION が注入されなかった（原文のまま）: body=%s", gotBody)
 			}
 		})
+	}
+}
+
+// ---- S6: tools/call profile flow -------------------------------------------
+
+// recordingProfileSTS は AssumeRole の呼び出し回数と最後の入力を記録するテスト用モック。
+type recordingProfileSTS struct {
+	mu        sync.Mutex
+	calls     int
+	lastInput *sts.AssumeRoleInput
+	err       error
+}
+
+func (m *recordingProfileSTS) AssumeRole(_ context.Context, in *sts.AssumeRoleInput, _ ...func(*sts.Options)) (*sts.AssumeRoleOutput, error) {
+	m.mu.Lock()
+	m.calls++
+	m.lastInput = in
+	m.mu.Unlock()
+	if m.err != nil {
+		return nil, m.err
+	}
+	expiry := time.Now().Add(1 * time.Hour)
+	return &sts.AssumeRoleOutput{
+		Credentials: &ststypes.Credentials{
+			AccessKeyId:     aws.String("AKIAPROFILE"),
+			SecretAccessKey: aws.String("secretp"),
+			SessionToken:    aws.String("tokenp"),
+			Expiration:      &expiry,
+		},
+	}, nil
+}
+
+func resetProfileCaches(t *testing.T) {
+	t.Helper()
+	profileCredsCache = sync.Map{}
+	profileSchemaConflicts = sync.Map{}
+	t.Cleanup(func() {
+		profileCredsCache = sync.Map{}
+		profileSchemaConflicts = sync.Map{}
+	})
+}
+
+const testProfilesJSON = `{"dev":{"role_arn":"arn:aws:iam::111111111111:role/McpDev","account_id":"111111111111","external_id":"ext-dev"}}`
+
+func runProfileRequest(cfg profileConfig, user *idproxy.User, stsClient stscreds.AssumeRoleAPIClient, body string, target *url.URL) (*httptest.ResponseRecorder, bool) {
+	req := httptest.NewRequest("POST", "/mcp", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	handled := handleProfileRequest(rec, req, user, cfg, stsClient, target, "us-east-1", "ap-northeast-1", time.Hour)
+	return rec, handled
+}
+
+func TestToolsCallProfile_Success(t *testing.T) {
+	resetProfileCaches(t)
+
+	var capturedBody string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		capturedBody = string(b)
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(`{"jsonrpc":"2.0","id":7,"result":{}}`))
+	}))
+	defer upstream.Close()
+	target, _ := url.Parse(upstream.URL)
+
+	cfg := mustProfileConfig(t, testProfilesJSON, `{"sub:user-1":["dev"]}`, "")
+	user := &idproxy.User{Subject: "user-1", Email: "u@example.com"}
+
+	// IAM_MODE 非依存: handleProfileRequest は常にランタイム credential（stsClient）から AssumeRole する。
+	for _, mode := range []string{"shared", "federated"} {
+		t.Run(mode, func(t *testing.T) {
+			resetProfileCaches(t)
+			capturedBody = ""
+			stsClient := &recordingProfileSTS{}
+			body := `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"call_aws","arguments":{"aws_profile":"dev","foo":"bar","_meta":{"k":"v"}}}}`
+			rec, handled := runProfileRequest(cfg, user, stsClient, body, target)
+
+			if !handled {
+				t.Fatal("handled=false、profile 対象 tools/call は横取りされるべき")
+			}
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200, body=%s", rec.Code, rec.Body.String())
+			}
+			if strings.Contains(capturedBody, "aws_profile") {
+				t.Errorf("上流 body に aws_profile が残っている: %s", capturedBody)
+			}
+			if !strings.Contains(capturedBody, `"foo":"bar"`) {
+				t.Errorf("他 arguments が保持されていない: %s", capturedBody)
+			}
+			if !strings.Contains(capturedBody, `"k":"v"`) {
+				t.Errorf("_meta が保持されていない: %s", capturedBody)
+			}
+			if stsClient.calls == 0 || stsClient.lastInput == nil {
+				t.Fatal("AssumeRole が呼ばれていない")
+			}
+			if got := aws.ToString(stsClient.lastInput.RoleArn); got != "arn:aws:iam::111111111111:role/McpDev" {
+				t.Errorf("AssumeRole RoleArn = %q, 設定の role_arn そのものであるべき（ARN 再構築禁止）", got)
+			}
+			if got := aws.ToString(stsClient.lastInput.ExternalId); got != "ext-dev" {
+				t.Errorf("AssumeRole ExternalId = %q, want ext-dev", got)
+			}
+		})
+	}
+}
+
+func TestToolsCallProfile_Errors(t *testing.T) {
+	cfg := mustProfileConfig(t, testProfilesJSON, `{"sub:user-1":["dev"]}`, "")
+	user := &idproxy.User{Subject: "user-1", Email: "u@example.com"}
+
+	newUpstream := func(count *int) (*url.URL, func()) {
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			*count++
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{}}`))
+		}))
+		u, _ := url.Parse(s.URL)
+		return u, s.Close
+	}
+
+	t.Run("missing_profile", func(t *testing.T) {
+		resetProfileCaches(t)
+		var count int
+		target, closeFn := newUpstream(&count)
+		defer closeFn()
+		body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"call_aws","arguments":{"foo":"bar"}}}`
+		rec, handled := runProfileRequest(cfg, user, &recordingProfileSTS{}, body, target)
+		if !handled || count != 0 {
+			t.Fatalf("handled=%v count=%d, 転送されるべきでない", handled, count)
+		}
+		var resp jsonRPCErrorResp
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("JSON-RPC error パース失敗: %v body=%s", err, rec.Body.String())
+		}
+		if resp.Error.Code != -32602 {
+			t.Errorf("code = %d, want -32602", resp.Error.Code)
+		}
+		if !strings.Contains(resp.Error.Message, "dev") {
+			t.Errorf("利用可能 profile 一覧が含まれていない: %s", resp.Error.Message)
+		}
+	})
+
+	t.Run("unknown_and_forbidden_same_message", func(t *testing.T) {
+		resetProfileCaches(t)
+		var count int
+		target, closeFn := newUpstream(&count)
+		defer closeFn()
+		// (b) 不明 profile
+		unknownBody := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"call_aws","arguments":{"aws_profile":"ghost"}}}`
+		recU, _ := runProfileRequest(cfg, user, &recordingProfileSTS{}, unknownBody, target)
+		// (c) 権限なし: prod は cfg に存在しないので、存在するが未許可を作る
+		cfg2 := mustProfileConfig(t, `{"dev":{"role_arn":"arn:aws:iam::111111111111:role/McpDev","account_id":"111111111111"},"prod":{"role_arn":"arn:aws:iam::222222222222:role/McpProd","account_id":"222222222222"}}`, `{"sub:user-1":["dev"]}`, "")
+		forbiddenBody := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"call_aws","arguments":{"aws_profile":"prod"}}}`
+		recF, _ := runProfileRequest(cfg2, user, &recordingProfileSTS{}, forbiddenBody, target)
+
+		var ru, rf jsonRPCErrorResp
+		_ = json.Unmarshal(recU.Body.Bytes(), &ru)
+		_ = json.Unmarshal(recF.Body.Bytes(), &rf)
+		if ru.Error.Message != rf.Error.Message {
+			t.Errorf("不明 profile と権限なしの文言が異なる: %q vs %q", ru.Error.Message, rf.Error.Message)
+		}
+		if ru.Error.Code != -32602 || rf.Error.Code != -32602 {
+			t.Errorf("code は -32602 であるべき: %d, %d", ru.Error.Code, rf.Error.Code)
+		}
+		if count != 0 {
+			t.Errorf("転送されるべきでない: count=%d", count)
+		}
+	})
+
+	t.Run("assume_role_failure", func(t *testing.T) {
+		resetProfileCaches(t)
+		var count int
+		target, closeFn := newUpstream(&count)
+		defer closeFn()
+		stsClient := &recordingProfileSTS{err: errors.New("boom")}
+		body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"call_aws","arguments":{"aws_profile":"dev"}}}`
+		rec, handled := runProfileRequest(cfg, user, stsClient, body, target)
+		if !handled || count != 0 {
+			t.Fatalf("handled=%v count=%d", handled, count)
+		}
+		var resp jsonRPCErrorResp
+		_ = json.Unmarshal(rec.Body.Bytes(), &resp)
+		if resp.Error.Code != -32000 {
+			t.Errorf("code = %d, want -32000", resp.Error.Code)
+		}
+	})
+
+	t.Run("unparseable_body_400", func(t *testing.T) {
+		resetProfileCaches(t)
+		var count int
+		target, closeFn := newUpstream(&count)
+		defer closeFn()
+		body := `{not json`
+		rec, handled := runProfileRequest(cfg, user, &recordingProfileSTS{}, body, target)
+		if !handled {
+			t.Fatal("handled=false、fail-closed で横取りされるべき")
+		}
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("status = %d, want 400 (id 不明の parse 不能)", rec.Code)
+		}
+		if count != 0 {
+			t.Errorf("転送されるべきでない: count=%d", count)
+		}
+	})
+}
+
+func TestToolsCallProfile_TasksRejected(t *testing.T) {
+	resetProfileCaches(t)
+	var count int
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		count++
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+	target, _ := url.Parse(upstream.URL)
+
+	cfg := mustProfileConfig(t, testProfilesJSON, `{"sub:user-1":["dev"]}`, "")
+	user := &idproxy.User{Subject: "user-1"}
+	body := `{"jsonrpc":"2.0","id":9,"method":"tasks/get","params":{}}`
+	rec, handled := runProfileRequest(cfg, user, &recordingProfileSTS{}, body, target)
+	if !handled {
+		t.Fatal("handled=false、tasks/ は拒否されるべき")
+	}
+	if count != 0 {
+		t.Errorf("tasks/ が転送された: count=%d", count)
+	}
+	var resp jsonRPCErrorResp
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("JSON-RPC error であるべき: %v body=%s", err, rec.Body.String())
+	}
+	if resp.Error.Code == 0 {
+		t.Errorf("error オブジェクトが無い: %s", rec.Body.String())
+	}
+}
+
+func TestToolsCallProfile_CredsCache(t *testing.T) {
+	resetProfileCaches(t)
+	cfg := mustProfileConfig(t, testProfilesJSON, `{"sub:user-1":["dev"]}`, "")
+	def := cfg.Profiles["dev"]
+	stsClient := &recordingProfileSTS{}
+	ctx := context.Background()
+
+	c1, _, err := getProfileCredentials(ctx, stsClient, def, "user-1", "u@example.com", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c1.Retrieve(ctx); err != nil {
+		t.Fatal(err)
+	}
+	c2, _, _ := getProfileCredentials(ctx, stsClient, def, "user-1", "u@example.com", time.Hour)
+	if _, err := c2.Retrieve(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if stsClient.calls != 1 {
+		t.Errorf("キャッシュヒット時に STS 再呼び出し: calls=%d, want 1", stsClient.calls)
+	}
+
+	// 異なる external_id は別エントリ（別 STS 呼び出し）。
+	def2 := def
+	def2.ExternalID = "other-ext"
+	c3, _, _ := getProfileCredentials(ctx, stsClient, def2, "user-1", "u@example.com", time.Hour)
+	if _, err := c3.Retrieve(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if stsClient.calls != 2 {
+		t.Errorf("異なる external_id は別エントリであるべき: calls=%d, want 2", stsClient.calls)
+	}
+}
+
+func TestToolsCallProfile_Disabled(t *testing.T) {
+	resetProfileCaches(t)
+	var count int
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		count++
+	}))
+	defer upstream.Close()
+	target, _ := url.Parse(upstream.URL)
+
+	cfg := mustProfileConfig(t, "", "", "") // disabled
+	user := &idproxy.User{Subject: "user-1"}
+
+	for _, body := range []string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"call_aws","arguments":{"aws_profile":"dev"}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tasks/get","params":{}}`,
+	} {
+		_, handled := runProfileRequest(cfg, user, &recordingProfileSTS{}, body, target)
+		if handled {
+			t.Errorf("disabled 時は横取りしないべき: body=%s", body)
+		}
+	}
+}
+
+func TestToolsCallProfile_NonAllowlistTool(t *testing.T) {
+	resetProfileCaches(t)
+	var count int
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { count++ }))
+	defer upstream.Close()
+	target, _ := url.Parse(upstream.URL)
+
+	cfg := mustProfileConfig(t, testProfilesJSON, `{"sub:user-1":["dev"]}`, "call_aws")
+	user := &idproxy.User{Subject: "user-1"}
+
+	// allowlist 外 tool: aws_profile 無しでも従来経路（handled=false）。
+	otherBody := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"other_tool","arguments":{}}}`
+	if _, handled := runProfileRequest(cfg, user, &recordingProfileSTS{}, otherBody, target); handled {
+		t.Error("allowlist 外 tool は横取りしないべき")
+	}
+
+	// schema conflict tool: profileSchemaConflicts に載る tool は従来経路。
+	profileSchemaConflicts.Store("call_aws", true)
+	conflictBody := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"call_aws","arguments":{}}}`
+	if _, handled := runProfileRequest(cfg, user, &recordingProfileSTS{}, conflictBody, target); handled {
+		t.Error("schema conflict tool は横取りしないべき")
+	}
+}
+
+// runToolsListThroughGateway は tools/list リクエストを handleProfileRequest → buildProxy の
+// フルパイプラインで流し、S5（tools/list 応答書き換え）を検証するためのヘルパー。
+// handleProfileRequest が context に profileListRewriteInfo を載せた場合、その r を buildProxy に渡す。
+func runToolsListThroughGateway(t *testing.T, cfg profileConfig, user *idproxy.User, target *url.URL) *http.Response {
+	t.Helper()
+	body := `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`
+	req := httptest.NewRequest("POST", "/mcp", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+
+	handled := handleProfileRequest(rec, req, user, cfg, &recordingProfileSTS{}, target, "us-east-1", "ap-northeast-1", time.Hour)
+	if handled {
+		t.Fatal("tools/list は handleProfileRequest に横取りされないべき（handled=false を期待）")
+	}
+
+	proxy := buildProxy(target, http.DefaultTransport)
+	proxy.ServeHTTP(rec, req)
+	return &http.Response{StatusCode: rec.Code, Header: rec.Header(), Body: io.NopCloser(bytes.NewReader(rec.Body.Bytes()))}
+}
+
+// TestToolsListRewrite_JSON: application/json で返る tools/list 応答に aws_profile enum が
+// 注入され、Content-Length が再計算されることを確認する。
+func TestToolsListRewrite_JSON(t *testing.T) {
+	resetProfileCaches(t)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"call_aws","inputSchema":{"type":"object","properties":{}}}]}}`))
+	}))
+	defer upstream.Close()
+	target, _ := url.Parse(upstream.URL)
+
+	cfg := mustProfileConfig(t, testProfilesJSON, `{"sub:user-1":["dev"]}`, "")
+	user := &idproxy.User{Subject: "user-1", Email: "u@example.com"}
+
+	resp := runToolsListThroughGateway(t, cfg, user, target)
+	body, _ := io.ReadAll(resp.Body)
+
+	if !strings.Contains(string(body), `"aws_profile"`) {
+		t.Fatalf("aws_profile schema が注入されていない: %s", body)
+	}
+	if !strings.Contains(string(body), `"dev"`) {
+		t.Fatalf("enum に allowed_profiles が含まれていない: %s", body)
+	}
+	wantLen := fmt.Sprintf("%d", len(body))
+	if got := resp.Header.Get("Content-Length"); got != wantLen {
+		t.Errorf("Content-Length = %q, want %q", got, wantLen)
+	}
+}
+
+// TestToolsListRewrite_AcceptHeader: tools/list 判定時に上流へ Accept: application/json /
+// Accept-Encoding: identity が強制され、gzip で返ってきた場合も gunzip→加工→identity で
+// 返すことを確認する。
+func TestToolsListRewrite_AcceptHeader(t *testing.T) {
+	resetProfileCaches(t)
+	var capturedAccept, capturedAcceptEncoding string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		capturedAccept = r.Header.Get("Accept")
+		capturedAcceptEncoding = r.Header.Get("Accept-Encoding")
+
+		plain := []byte(`{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"call_aws","inputSchema":{"type":"object","properties":{}}}]}}`)
+		var buf bytes.Buffer
+		gw := gzip.NewWriter(&buf)
+		_, _ = gw.Write(plain)
+		_ = gw.Close()
+
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Encoding", "gzip")
+		w.WriteHeader(http.StatusOK)
+		w.Write(buf.Bytes())
+	}))
+	defer upstream.Close()
+	target, _ := url.Parse(upstream.URL)
+
+	cfg := mustProfileConfig(t, testProfilesJSON, `{"sub:user-1":["dev"]}`, "")
+	user := &idproxy.User{Subject: "user-1", Email: "u@example.com"}
+
+	resp := runToolsListThroughGateway(t, cfg, user, target)
+
+	if capturedAccept != "application/json" {
+		t.Errorf("上流への Accept = %q, want application/json", capturedAccept)
+	}
+	if capturedAcceptEncoding != "identity" {
+		t.Errorf("上流への Accept-Encoding = %q, want identity", capturedAcceptEncoding)
+	}
+	if got := resp.Header.Get("Content-Encoding"); got != "" {
+		t.Errorf("クライアント応答の Content-Encoding が残っている: %q", got)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	if !strings.Contains(string(body), `"aws_profile"`) {
+		t.Fatalf("gzip 応答からの gunzip→加工が行われていない: %s", body)
+	}
+	wantLen := fmt.Sprintf("%d", len(body))
+	if got := resp.Header.Get("Content-Length"); got != wantLen {
+		t.Errorf("Content-Length = %q, want %q", got, wantLen)
+	}
+}
+
+// TestToolsListRewrite_SSEPassthrough: 上流が text/event-stream で tools/list 応答を返した場合、
+// 無加工でパススルーされることを確認する（schema 注入は UX 補助のみ）。
+func TestToolsListRewrite_SSEPassthrough(t *testing.T) {
+	resetProfileCaches(t)
+	const sseBody = "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"call_aws\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}]}}\n\n"
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(sseBody))
+	}))
+	defer upstream.Close()
+	target, _ := url.Parse(upstream.URL)
+
+	cfg := mustProfileConfig(t, testProfilesJSON, `{"sub:user-1":["dev"]}`, "")
+	user := &idproxy.User{Subject: "user-1", Email: "u@example.com"}
+
+	resp := runToolsListThroughGateway(t, cfg, user, target)
+	body, _ := io.ReadAll(resp.Body)
+
+	if string(body) != sseBody {
+		t.Errorf("SSE 応答が無加工でパススルーされていない:\n got:  %q\n want: %q", body, sseBody)
+	}
+}
+
+// TestToolsListRewrite_Disabled: AWS_PROFILES 未設定時は Rewrite/ModifyResponse が
+// 一切ヘッダー・ボディに触れないことを確認する（後方互換）。
+func TestToolsListRewrite_Disabled(t *testing.T) {
+	resetProfileCaches(t)
+	const origBody = `{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"call_aws","inputSchema":{"type":"object","properties":{}}}]}}`
+	var capturedAccept string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		capturedAccept = r.Header.Get("Accept")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(origBody))
+	}))
+	defer upstream.Close()
+	target, _ := url.Parse(upstream.URL)
+
+	cfg := mustProfileConfig(t, "", "", "") // disabled
+	user := &idproxy.User{Subject: "user-1", Email: "u@example.com"}
+
+	resp := runToolsListThroughGateway(t, cfg, user, target)
+	body, _ := io.ReadAll(resp.Body)
+
+	if string(body) != origBody {
+		t.Errorf("disabled 時にボディが書き換えられた:\n got:  %s\n want: %s", body, origBody)
+	}
+	// disabled 時は既存の Accept ヘッダー設定（application/json, text/event-stream）のみが付く。
+	if capturedAccept != "application/json, text/event-stream" {
+		t.Errorf("disabled 時に Accept ヘッダーが変更された: %q", capturedAccept)
 	}
 }

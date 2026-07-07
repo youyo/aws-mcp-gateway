@@ -599,9 +599,56 @@ aws-mcp-gateway
 }
 ```
 
+## Account Switching: `aws_profile` (Recommended)
+
+The recommended way to let a single MCP client switch between AWS accounts/roles is the `aws_profile` argument, enabled by setting `AWS_PROFILES`. Compared to path-based AssumeRole routing below, it lets one client connection call multiple accounts per-tool-call instead of pinning the whole connection to one account/role via the URL path, and it enforces per-user authorization on the gateway side.
+
+This is an **opt-in** feature: setting `AWS_PROFILES` makes `aws_profile` a **required** argument on every tool it applies to (see `AWS_PROFILE_TOOLS` below) — existing clients that don't send it will start getting an error until updated. Leave `AWS_PROFILES` unset and nothing changes (full backward compatibility).
+
+### How it works
+
+1. Admin defines named profiles (`AWS_PROFILES`) and which users may use which profiles (`AWS_PROFILE_USERS`).
+2. `tools/list` responses get an `aws_profile` enum property injected into the `inputSchema` of the tools it applies to, as a UX hint for the client (not itself an authorization boundary).
+3. On `tools/call`, the gateway extracts `aws_profile` from `arguments`, authorizes the caller against `AWS_PROFILE_USERS`, calls STS `AssumeRole` with the profile's `role_arn` (always from the gateway's own runtime credentials, regardless of `IAM_MODE`), strips `aws_profile` from `arguments`, and forwards the request signed with the assumed role's credentials.
+
+### Environment variables
+
+| Variable | Description |
+|----------|-------------|
+| `AWS_PROFILES` | JSON object. Profile name → `{"role_arn": "...", "account_id": "...", "external_id"?: "...", "description"?: "..."}`. Setting this enables the feature. `role_arn` must be a strict IAM role ARN (`arn:<partition>:iam::<12-digit-account>:role/<path>`); its account must match `account_id`, or the gateway fails to start. |
+| `AWS_PROFILE_USERS` | JSON object. Key → allowed profile name list. Keys are either `"sub:<subject>"`, a plain email (matched case-insensitively), or `"*"` as the default for unmatched users. `sub:` keys take priority over email keys; a user with either an explicit `sub:` or email entry does **not** also get the `"*"` list merged in. Any profile name referenced here must exist in `AWS_PROFILES`, or the gateway fails to start. Unmatched users get zero profiles (deny by default). |
+| `AWS_PROFILE_TOOLS` | Comma-separated tool name allowlist. Only these tools get the `aws_profile` schema injection and required-argument enforcement. Unset = all tools. |
+
+Example:
+
+```json
+{
+  "dev": {"role_arn": "arn:aws:iam::111111111111:role/McpDev", "account_id": "111111111111"},
+  "prod": {"role_arn": "arn:aws:iam::222222222222:role/McpProd", "account_id": "222222222222", "external_id": "shared-secret"}
+}
+```
+
+```json
+{
+  "sub:1234567890": ["prod"],
+  "alice@example.com": ["dev"],
+  "*": []
+}
+```
+
+### Errors and behavior notes
+
+- Errors are returned as JSON-RPC errors on HTTP 200 (`-32602` for missing/unknown/forbidden profile, `-32000` for AssumeRole failure). An unknown profile and a profile the user isn't authorized for return the **same error message** — the gateway does not reveal which profiles exist.
+- If `AWS_PROFILES` is enabled, `tasks/*` methods are rejected outright (no async-task binding for profile credentials yet).
+- The GET SSE stream never carries `aws_profile` credentials — only per-request `tools/call` over POST is covered. Binding a profile to an `Mcp-Session-Id` for the life of a session is a possible future extension, not implemented today.
+- Authorization is keyed by the caller's identity from your IdP (email/sub) as verified by the auth layer in front of the gateway (see [Security Considerations](#security-considerations)); it does not re-verify identity itself.
+- Audit logs record `profile_call_accepted` / `profile_call_denied` / `profile_assume_role_failed` / `profile_call_upstream_status` events (see [Audit Traceability](#audit-traceability)).
+
+See [`docs/specs/aws-profile-ux-spec.md`](docs/specs/aws-profile-ux-spec.md) for the full design (trust model, fail-closed rules, caching, etc).
+
 ## Multi-Account AssumeRole Routing
 
-The gateway supports routing requests to multiple AWS accounts via path-based AssumeRole:
+Path-based AssumeRole routing remains supported for backward compatibility and for use cases where a URL-level account/role binding per connection is preferred. The gateway supports routing requests to multiple AWS accounts via path-based AssumeRole:
 
 ```
 /mcp/assumerole/accounts/{account_id}/rolename/{role_name}
