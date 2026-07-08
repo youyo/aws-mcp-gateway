@@ -6,6 +6,8 @@
 
 ---
 
+> 代替（推奨）方式として、tool call 単位で `aws_profile` を切り替える `aws_profile` ベース切替方式がある。詳細は [docs/specs/aws-profile-ux-spec.md](./aws-profile-ux-spec.md) を参照。
+
 ## 1. 背景・目的
 
 ### 現状の課題
