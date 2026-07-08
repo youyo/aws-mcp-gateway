@@ -31,6 +31,7 @@ AWS 認証情報は環境から自動解決されます（Lambda 実行ロール
 - **Streamable HTTP 透過プロキシ** — MCP メッセージをそのまま通過
 - **per-user IAM 分離** — OIDC ユーザーごとの一時認証情報（federated モード）
 - **マルチアカウント AssumeRole ルーティング** — パスベースルーティング（`/mcp/assumerole/accounts/{account_id}/rolename/{role_name}`）により、ゲートウェイを複数デプロイせずに複数の AWS アカウントへの IAM ロール assume が可能
+- **tool call 単位のアカウント切替** — `aws_profile` により、認可されたユーザーが単一の MCP 接続から tool call 単位で AWS プロファイル/アカウントを切替可能（[アカウント切替: `aws_profile`](#アカウント切替-aws_profile推奨) 参照）
 - **CloudTrail 監査トレーサビリティ**
 - **JSON 構造化ログ** — `log/slog` 経由
 
@@ -66,6 +67,9 @@ AWS 認証情報は環境から自動解決されます（Lambda 実行ロール
 | `ASSUMEROLE_ALLOWED_ACCOUNTS` | AssumeRole を許可する AWS アカウント ID の一覧（カンマ区切り）。未設定の場合、`/mcp/assumerole/` へのすべてのリクエストは 403 を返す。 | none |
 | `ASSUMEROLE_ALLOWED_ROLE_NAMES` | AssumeRole を許可する IAM ロール名の一覧（カンマ区切り）。未設定の場合、`/mcp/assumerole/` へのすべてのリクエストは 403 を返す。 | none |
 | `ASSUMEROLE_MAX_CACHE_TTL` | AssumeRole クレデンシャルキャッシュの最大 TTL（例: `15m`、`30m`）。デフォルトは `55m`（STS 有効期限 1h - バッファ 5min）。短くするほど IdP revocation への追従が速くなるが STS 呼び出し頻度が増加する。 | `55m` |
+| `AWS_PROFILES` | JSON オブジェクト。profile 名 → `{role_arn, account_id, external_id?, description?}`。tool call 単位の `aws_profile` アカウント切替を有効化する。[アカウント切替: `aws_profile`](#アカウント切替-aws_profile推奨) 参照。 | none（機能無効） |
+| `AWS_PROFILE_USERS` | JSON オブジェクト。キー（`"sub:<subject>"`、email、または `"*"`）→ 許可 profile 名リスト。[アカウント切替: `aws_profile`](#アカウント切替-aws_profile推奨) 参照。 | none（全ユーザー拒否） |
+| `AWS_PROFILE_TOOLS` | `aws_profile` を注入する tool 名のカンマ区切り allowlist。[アカウント切替: `aws_profile`](#アカウント切替-aws_profile推奨) 参照。 | none（対象 tool なし） |
 
 > **注:** `AWS_MCP_REGION` は接続する MCP Server エンドポイントのリージョン（`us-east-1` または `eu-central-1`）を制御します。新リージョンが追加されたらこの変数を変更するだけで対応できます。`TARGET_AWS_REGION` は AWS 操作のデフォルトリージョンで、MCP Server のリージョンとは異なっていても構いません。
 

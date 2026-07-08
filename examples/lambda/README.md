@@ -327,6 +327,8 @@ ASSUME_ROLE_ARN (account B — 別アカウントリソース)
 
 **ユースケース:** EntraID で認証したユーザーが、ユーザー別の CloudTrail 追跡を維持しつつ別 AWS アカウントのリソースにアクセスする。
 
+> **注:** `aws_profile` ベースのアカウント切替（`AWS_PROFILES` 等）は `IAM_MODE`/`ASSUME_ROLE_ARN` と独立しており、常に gateway 実行ロールの認証情報から AssumeRole する。
+
 **Step 1: FEDERATED_ROLE_ARN に AssumeRole 許可を追加**
 
 ```bash

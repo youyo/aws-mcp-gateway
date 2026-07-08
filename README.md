@@ -31,6 +31,7 @@ AWS credentials are resolved automatically from the environment (Lambda executio
 - **Streamable HTTP transparent proxy** — MCP messages pass through unchanged
 - **Per-AWS-account isolation** — deploy one instance per account with its own IAM role
 - **Multi-account AssumeRole routing** — path-based routing (`/mcp/assumerole/accounts/{account_id}/rolename/{role_name}`) to assume IAM roles across multiple AWS accounts without deploying separate gateways
+- **Per-tool-call account switching** via `aws_profile` — authorized users can switch AWS profile/account per tool call from a single MCP connection (see [Account Switching: `aws_profile`](#account-switching-aws_profile-recommended))
 - **JSON structured logging** via `log/slog`
 
 ## Environment Variables
@@ -65,6 +66,9 @@ AWS credentials are resolved automatically from the environment (Lambda executio
 | `ASSUMEROLE_ALLOWED_ACCOUNTS` | Comma-separated list of allowed AWS account IDs (12 digits each) for AssumeRole path routing. If unset, all requests to `/mcp/assumerole/` return 403. | none |
 | `ASSUMEROLE_ALLOWED_ROLE_NAMES` | Comma-separated list of allowed IAM role names for AssumeRole path routing. If unset, all requests to `/mcp/assumerole/` return 403. | none |
 | `ASSUMEROLE_MAX_CACHE_TTL` | Maximum TTL for AssumeRole credential cache (e.g. `15m`, `30m`). Default is `55m` (STS 1h expiry minus 5min buffer). Shorter values improve IdP revocation responsiveness at the cost of more frequent STS calls. | `55m` |
+| `AWS_PROFILES` | JSON object. Profile name → `{role_arn, account_id, external_id?, description?}`. Enables per-tool-call `aws_profile` account switching. See [Account Switching: `aws_profile`](#account-switching-aws_profile-recommended). | none (feature disabled) |
+| `AWS_PROFILE_USERS` | JSON object. Key (`"sub:<subject>"`, email, or `"*"`) → allowed profile name list. See [Account Switching: `aws_profile`](#account-switching-aws_profile-recommended). | none (all users denied) |
+| `AWS_PROFILE_TOOLS` | Comma-separated tool name allowlist for `aws_profile` injection. See [Account Switching: `aws_profile`](#account-switching-aws_profile-recommended). | none (no tools affected) |
 
 > **Note:** `AWS_MCP_REGION` controls which MCP server endpoint to connect to (`us-east-1` or `eu-central-1`). When a new region becomes available, just change this variable. `TARGET_AWS_REGION` sets the default region for AWS operations — these can be different.
 
