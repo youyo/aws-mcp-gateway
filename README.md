@@ -66,9 +66,9 @@ AWS credentials are resolved automatically from the environment (Lambda executio
 | `ASSUMEROLE_ALLOWED_ACCOUNTS` | Comma-separated list of allowed AWS account IDs (12 digits each) for AssumeRole path routing. If unset, all requests to `/mcp/assumerole/` return 403. | none |
 | `ASSUMEROLE_ALLOWED_ROLE_NAMES` | Comma-separated list of allowed IAM role names for AssumeRole path routing. If unset, all requests to `/mcp/assumerole/` return 403. | none |
 | `ASSUMEROLE_MAX_CACHE_TTL` | Maximum TTL for AssumeRole credential cache (e.g. `15m`, `30m`). Default is `55m` (STS 1h expiry minus 5min buffer). Shorter values improve IdP revocation responsiveness at the cost of more frequent STS calls. | `55m` |
-| `AWS_PROFILES` | JSON object. Profile name → `{role_arn, account_id, external_id?, description?}`. Enables per-tool-call `aws_profile` account switching. See [Account Switching: `aws_profile`](#account-switching-aws_profile-recommended). | none (feature disabled) |
-| `AWS_PROFILE_USERS` | JSON object. Key (`"sub:<subject>"`, email, or `"*"`) → allowed profile name list. See [Account Switching: `aws_profile`](#account-switching-aws_profile-recommended). | none (all users denied) |
-| `AWS_PROFILE_TOOLS` | Comma-separated tool name allowlist for `aws_profile` injection. See [Account Switching: `aws_profile`](#account-switching-aws_profile-recommended). | none (no tools affected) |
+| `AWS_PROFILE_CONFIG_S3` | `s3://<bucket>/<key>[?versionId=<id>]`. Enables per-tool-call `aws_profile` account switching by loading a JSON config document from S3. See [Account Switching: `aws_profile`](#account-switching-aws_profile-recommended). | none (feature disabled) |
+| `AWS_PROFILE_CONFIG_S3_REGION` | Region used to fetch the `AWS_PROFILE_CONFIG_S3` object. See [Account Switching: `aws_profile`](#account-switching-aws_profile-recommended). | `AWS_REGION`, then `AWS_MCP_REGION` |
+| `AWS_PROFILE_CONFIG_S3_BUCKET_OWNER` | 12-digit AWS account ID passed as `ExpectedBucketOwner` on the S3 fetch, to guard against a misconfigured bucket. See [Account Switching: `aws_profile`](#account-switching-aws_profile-recommended). | none |
 
 > **Note:** `AWS_MCP_REGION` controls which MCP server endpoint to connect to (`us-east-1` or `eu-central-1`). When a new region becomes available, just change this variable. `TARGET_AWS_REGION` sets the default region for AWS operations — these can be different.
 
@@ -605,48 +605,104 @@ aws-mcp-gateway
 
 ## Account Switching: `aws_profile` (Recommended)
 
-The recommended way to let a single MCP client switch between AWS accounts/roles is the `aws_profile` argument, enabled by setting `AWS_PROFILES`. Compared to path-based AssumeRole routing below, it lets one client connection call multiple accounts per-tool-call instead of pinning the whole connection to one account/role via the URL path, and it enforces per-user authorization on the gateway side.
+The recommended way to let a single MCP client switch between AWS accounts/roles is the `aws_profile` argument, enabled by pointing `AWS_PROFILE_CONFIG_S3` at a JSON configuration document in S3. Compared to path-based AssumeRole routing below, it lets one client connection call multiple accounts per-tool-call instead of pinning the whole connection to one account/role via the URL path, and it enforces per-user authorization on the gateway side.
 
-This is an **opt-in** feature: setting `AWS_PROFILES` makes `aws_profile` a **required** argument on every tool it applies to (see `AWS_PROFILE_TOOLS` below) — existing clients that don't send it will start getting an error until updated. Leave `AWS_PROFILES` unset and nothing changes (full backward compatibility).
+This is an **opt-in** feature: setting `AWS_PROFILE_CONFIG_S3` makes `aws_profile` a **required** argument on every tool it applies to (see `tools` in the config document below) — existing clients that don't send it will start getting an error until updated. Leave `AWS_PROFILE_CONFIG_S3` unset and nothing changes (full backward compatibility).
+
+> **BREAKING CHANGE (v2.0.0):** The previous three-environment-variable configuration (`AWS_PROFILES`, `AWS_PROFILE_USERS`, `AWS_PROFILE_TOOLS`) has been removed to support 100+ profiles without hitting the Lambda environment variable size limit (4KB). These variables are now silently ignored — no error is raised — on this version. Configure the feature via `AWS_PROFILE_CONFIG_S3` instead.
 
 ### How it works
 
-1. Admin defines named profiles (`AWS_PROFILES`) and which users may use which profiles (`AWS_PROFILE_USERS`).
-2. `tools/list` responses get an `aws_profile` enum property injected into the `inputSchema` of the tools it applies to, as a UX hint for the client (not itself an authorization boundary).
-3. On `tools/call`, the gateway extracts `aws_profile` from `arguments`, authorizes the caller against `AWS_PROFILE_USERS`, calls STS `AssumeRole` with the profile's `role_arn` (always from the gateway's own runtime credentials, regardless of `IAM_MODE`), strips `aws_profile` from `arguments`, and forwards the request signed with the assumed role's credentials.
+1. Admin publishes a single JSON configuration document (`profiles` + `users` + `tools`, see schema below) to S3 and points `AWS_PROFILE_CONFIG_S3` at it.
+2. On cold start, the gateway fetches and validates the document. A missing, malformed, or invalid document causes the gateway to fail to start (fail-closed). Config changes only take effect on the next cold start (e.g. Lambda execution environment recreation) — an already-running instance keeps its loaded config.
+3. `tools/list` responses get an `aws_profile` enum property injected into the `inputSchema` of the tools it applies to, as a UX hint for the client (not itself an authorization boundary).
+4. On `tools/call`, the gateway extracts `aws_profile` from `arguments`, authorizes the caller against the document's `users` map, calls STS `AssumeRole` with the profile's `role_arn` (always from the gateway's own runtime credentials, regardless of `IAM_MODE`), strips `aws_profile` from `arguments`, and forwards the request signed with the assumed role's credentials.
 
 ### Environment variables
 
 | Variable | Description |
 |----------|-------------|
-| `AWS_PROFILES` | JSON object. Profile name → `{"role_arn": "...", "account_id": "...", "external_id"?: "...", "description"?: "..."}`. Setting this enables the feature. `role_arn` must be a strict IAM role ARN (`arn:<partition>:iam::<12-digit-account>:role/<path>`); its account must match `account_id`, or the gateway fails to start. |
-| `AWS_PROFILE_USERS` | JSON object. Key → allowed profile name list. Keys are either `"sub:<subject>"`, a plain email (matched case-insensitively), or `"*"` as the default for unmatched users. `sub:` keys take priority over email keys; a user with either an explicit `sub:` or email entry does **not** also get the `"*"` list merged in. Any profile name referenced here must exist in `AWS_PROFILES`, or the gateway fails to start. Unmatched users get zero profiles (deny by default). |
-| `AWS_PROFILE_TOOLS` | Comma-separated tool name allowlist. Only these tools get the `aws_profile` schema injection and required-argument enforcement. Unset = all tools. |
+| `AWS_PROFILE_CONFIG_S3` | `s3://<bucket>/<key>[?versionId=<id>]`. The sole entry point for this feature. Setting it enables `aws_profile`; leaving it unset disables the feature entirely (opt-in). A malformed URI, a fetch failure, or an invalid document causes the gateway to fail to start (fail-closed). |
+| `AWS_PROFILE_CONFIG_S3_REGION` | Region used to fetch the config object. Resolution order: this variable → `AWS_REGION` (Lambda execution region) → `AWS_MCP_REGION`. |
+| `AWS_PROFILE_CONFIG_S3_BUCKET_OWNER` | 12-digit AWS account ID. If set, passed as `ExpectedBucketOwner` on the S3 `GetObject` call to guard against pointing at the wrong bucket or a bucket takeover. An invalid (non-12-digit) value causes the gateway to fail to start. |
 
-Example:
+### Configuration document schema
 
-```json
-{
-  "dev": {"role_arn": "arn:aws:iam::111111111111:role/McpDev", "account_id": "111111111111"},
-  "prod": {"role_arn": "arn:aws:iam::222222222222:role/McpProd", "account_id": "222222222222", "external_id": "shared-secret"}
-}
-```
+The S3 object is a single JSON document:
 
 ```json
 {
-  "sub:1234567890": ["prod"],
-  "alice@example.com": ["dev"],
-  "*": []
+  "profiles": {
+    "dev": {"role_arn": "arn:aws:iam::111111111111:role/McpDev", "account_id": "111111111111"},
+    "prod": {"role_arn": "arn:aws:iam::222222222222:role/McpProd", "account_id": "222222222222", "external_id": "shared-secret", "description": "Production account"}
+  },
+  "users": {
+    "sub:1234567890": ["prod"],
+    "alice@example.com": ["dev"],
+    "*": []
+  },
+  "tools": ["call_aws"]
 }
 ```
+
+| Field | Required | Description |
+|---|---|---|
+| `profiles` | **Yes** (non-empty) | Profile name → `{"role_arn": string, "account_id": string, "external_id"?: string, "description"?: string}`. `role_arn` must be a strict IAM role ARN (`arn:<partition>:iam::<12-digit-account>:role/<path>`, no wildcards); its account must match `account_id`, or the gateway fails to start. |
+| `users` | No (defaults to deny-all) | Key → allowed profile name list. Keys are either `"sub:<subject>"`, a plain email (matched case-insensitively), or `"*"` as the default for unmatched users. `sub:` keys take priority over email keys; a user with either an explicit `sub:` or email entry does **not** also get the `"*"` list merged in. Any profile name referenced here must exist in `profiles`, or the gateway fails to start. Omitting `users` (or matching no key) means zero profiles for everyone (deny by default). |
+| `tools` | No (defaults to all tools) | Array of tool names that get the `aws_profile` schema injection and required-argument enforcement. Omit to target all tools; an explicit empty array (`[]`) is rejected as a startup error. |
+
+### Fetch behavior
+
+- `GetObject` uses a 10-second timeout and the AWS SDK's standard retry policy (up to 3 attempts).
+- The object is capped at 1 MiB; larger objects are rejected.
+- Pin to a specific S3 object version with `?versionId=<id>` in `AWS_PROFILE_CONFIG_S3`.
+- Config is loaded once per cold start — publishing a new version of the document has no effect on already-running instances.
+
+### Security recommendations
+
+- Enable versioning on the S3 bucket so you can pin to or roll back to a known-good `versionId`.
+- Restrict which IAM principals can write to the config object with a bucket policy, e.g.:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "AllowConfigWriteFromAdminRoleOnly",
+      "Effect": "Allow",
+      "Principal": {"AWS": "arn:aws:iam::111111111111:role/ProfileConfigAdmin"},
+      "Action": ["s3:PutObject"],
+      "Resource": "arn:aws:s3:::your-config-bucket/profile-config.json"
+    },
+    {
+      "Sid": "DenyAllOtherWrites",
+      "Effect": "Deny",
+      "NotPrincipal": {"AWS": "arn:aws:iam::111111111111:role/ProfileConfigAdmin"},
+      "Action": ["s3:PutObject", "s3:DeleteObject"],
+      "Resource": "arn:aws:s3:::your-config-bucket/profile-config.json"
+    }
+  ]
+}
+```
+
+- Set `AWS_PROFILE_CONFIG_S3_BUCKET_OWNER` to guard against a misconfigured bucket name or a bucket takeover.
+- Preflight-validate the document before uploading, e.g.:
+
+```bash
+jq empty profile-config.json  # syntax check
+AWS_PROFILE_CONFIG_S3=s3://your-config-bucket/profile-config.json go run . # verify the gateway starts against a staged copy
+```
+
+- S3 Object Lock is optional, not required.
 
 ### Errors and behavior notes
 
 - Errors are returned as JSON-RPC errors on HTTP 200 (`-32602` for missing/unknown/forbidden profile, `-32000` for AssumeRole failure). An unknown profile and a profile the user isn't authorized for return the **same error message** — the gateway does not reveal which profiles exist.
-- If `AWS_PROFILES` is enabled, `tasks/*` methods are rejected outright (no async-task binding for profile credentials yet).
+- If `aws_profile` is enabled, `tasks/*` methods are rejected outright (no async-task binding for profile credentials yet).
 - The GET SSE stream never carries `aws_profile` credentials — only per-request `tools/call` over POST is covered. Binding a profile to an `Mcp-Session-Id` for the life of a session is a possible future extension, not implemented today.
 - Authorization is keyed by the caller's identity from your IdP (email/sub) as verified by the auth layer in front of the gateway (see [Security Considerations](#security-considerations)); it does not re-verify identity itself.
 - Audit logs record `profile_call_accepted` / `profile_call_denied` / `profile_assume_role_failed` / `profile_call_upstream_status` events (see [Audit Traceability](#audit-traceability)).
+- **Known limitation:** with 100+ profiles, the injected `aws_profile` enum on `tools/list` grows proportionally to the number of profiles. This is tracked separately and is independent of the S3-based config loading described here.
 
 See [`docs/specs/aws-profile-ux-spec.md`](docs/specs/aws-profile-ux-spec.md) for the full design (trust model, fail-closed rules, caching, etc).
 
