@@ -656,6 +656,7 @@ func TestParseS3URI(t *testing.T) {
 		{name: "key 空は拒否", uri: "s3://bkt/", wantErr: true},
 		{name: "bucket 名不正は拒否", uri: "s3://B_ad/k", wantErr: true},
 		{name: "key の .. セグメントは拒否", uri: "s3://bkt/a/../c", wantErr: true},
+		{name: "fragment付きは拒否", uri: "s3://bkt/k#foo", wantErr: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -723,6 +724,30 @@ func TestLoadProfileConfigFromDocument(t *testing.T) {
 		want := `profile config document: "tools" must be omitted (= all tools) or non-empty`
 		if err.Error() != want {
 			t.Fatalf("error message mismatch:\n got: %q\nwant: %q", err.Error(), want)
+		}
+	})
+
+	t.Run("tools 空文字列要素は拒否", func(t *testing.T) {
+		doc := []byte(`{"profiles": {"dev": {"role_arn": "arn:aws:iam::111111111111:role/McpDev", "account_id": "111111111111"}}, "tools": [""]}`)
+		_, err := loadProfileConfigFromDocument(doc)
+		if err == nil {
+			t.Fatal("expected error for empty tools entry (must not silently become all-tools)")
+		}
+	})
+
+	t.Run("tools 空白のみ要素は拒否", func(t *testing.T) {
+		doc := []byte(`{"profiles": {"dev": {"role_arn": "arn:aws:iam::111111111111:role/McpDev", "account_id": "111111111111"}}, "tools": ["  "]}`)
+		_, err := loadProfileConfigFromDocument(doc)
+		if err == nil {
+			t.Fatal("expected error for whitespace-only tools entry")
+		}
+	})
+
+	t.Run("tools 要素にカンマを含む場合は拒否", func(t *testing.T) {
+		doc := []byte(`{"profiles": {"dev": {"role_arn": "arn:aws:iam::111111111111:role/McpDev", "account_id": "111111111111"}}, "tools": ["a,b"]}`)
+		_, err := loadProfileConfigFromDocument(doc)
+		if err == nil {
+			t.Fatal("expected error for comma-containing tools entry (must not silently split into two tools)")
 		}
 	})
 

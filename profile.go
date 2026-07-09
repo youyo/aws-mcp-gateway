@@ -73,7 +73,7 @@ func parseS3URI(uri string) (bucket, key, versionId string, err error) {
 	}
 
 	u, perr := url.Parse(uri)
-	if perr != nil || u.Scheme != "s3" {
+	if perr != nil || u.Scheme != "s3" || u.Fragment != "" {
 		return invalid()
 	}
 	bucket = u.Host
@@ -126,8 +126,19 @@ func loadProfileConfigFromDocument(doc []byte) (profileConfig, error) {
 		return profileConfig{}, requiredErr
 	}
 
-	if d.Tools != nil && len(*d.Tools) == 0 {
-		return profileConfig{}, errors.New(`profile config document: "tools" must be omitted (= all tools) or non-empty`)
+	if d.Tools != nil {
+		if len(*d.Tools) == 0 {
+			return profileConfig{}, errors.New(`profile config document: "tools" must be omitted (= all tools) or non-empty`)
+		}
+		for _, name := range *d.Tools {
+			trimmed := strings.TrimSpace(name)
+			if trimmed == "" {
+				return profileConfig{}, errors.New(`profile config document: "tools" entries must not be empty or whitespace`)
+			}
+			if strings.Contains(trimmed, ",") {
+				return profileConfig{}, fmt.Errorf(`profile config document: "tools" entry %q must not contain a comma`, name)
+			}
+		}
 	}
 
 	usersJSON := ""
