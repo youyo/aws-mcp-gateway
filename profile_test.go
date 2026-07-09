@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 )
 
@@ -626,6 +627,195 @@ func TestInjectAWSProfileSchema_EdgeCases(t *testing.T) {
 		enum := awsProfile["enum"].([]any)
 		if len(enum) != 0 {
 			t.Errorf("expected empty enum, got %v", enum)
+		}
+	})
+}
+
+// TestParseS3URI: s3://<bucket>/<key>[?versionId=...] の受理・拒否を検証する。
+func TestParseS3URI(t *testing.T) {
+	cases := []struct {
+		name          string
+		uri           string
+		wantBucket    string
+		wantKey       string
+		wantVersionID string
+		wantErr       bool
+	}{
+		{name: "最小形", uri: "s3://bkt/k", wantBucket: "bkt", wantKey: "k"},
+		{
+			name:          "ネストした key と versionId",
+			uri:           "s3://bkt/dir/k.json?versionId=abc",
+			wantBucket:    "bkt",
+			wantKey:       "dir/k.json",
+			wantVersionID: "abc",
+		},
+		{name: "versionId 空値は拒否", uri: "s3://bkt/k?versionId=", wantErr: true},
+		{name: "未知クエリパラメータは拒否", uri: "s3://bkt/k?foo=bar", wantErr: true},
+		{name: "他スキームは拒否", uri: "https://example.com/k", wantErr: true},
+		{name: "key 不在は拒否", uri: "s3://bkt", wantErr: true},
+		{name: "key 空は拒否", uri: "s3://bkt/", wantErr: true},
+		{name: "bucket 名不正は拒否", uri: "s3://B_ad/k", wantErr: true},
+		{name: "key の .. セグメントは拒否", uri: "s3://bkt/a/../c", wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			bucket, key, versionID, err := parseS3URI(tc.uri)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got nil (bucket=%q key=%q versionId=%q)", bucket, key, versionID)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if bucket != tc.wantBucket || key != tc.wantKey || versionID != tc.wantVersionID {
+				t.Fatalf("got (%q, %q, %q), want (%q, %q, %q)",
+					bucket, key, versionID, tc.wantBucket, tc.wantKey, tc.wantVersionID)
+			}
+		})
+	}
+}
+
+// TestLoadProfileConfigFromDocument: 統合 JSON ドキュメントのパース・検証・委譲を検証する。
+func TestLoadProfileConfigFromDocument(t *testing.T) {
+	t.Run("正常（profiles+users+tools）", func(t *testing.T) {
+		doc := []byte(`{
+			"profiles": {"dev": {"role_arn": "arn:aws:iam::111111111111:role/McpDev", "account_id": "111111111111"}},
+			"users": {"a@example.com": ["dev"]},
+			"tools": ["call_aws"]
+		}`)
+		cfg, err := loadProfileConfigFromDocument(doc)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !cfg.Enabled {
+			t.Fatal("expected Enabled=true")
+		}
+		if _, ok := cfg.UserProfiles["a@example.com"]; !ok {
+			t.Fatalf("expected user mapping, got: %+v", cfg.UserProfiles)
+		}
+		if cfg.ToolAllowlist == nil || !cfg.ToolAllowlist["call_aws"] {
+			t.Fatalf("expected ToolAllowlist with call_aws, got: %+v", cfg.ToolAllowlist)
+		}
+	})
+
+	t.Run("users・tools キーなしは空/全 tool", func(t *testing.T) {
+		doc := []byte(`{"profiles": {"dev": {"role_arn": "arn:aws:iam::111111111111:role/McpDev", "account_id": "111111111111"}}}`)
+		cfg, err := loadProfileConfigFromDocument(doc)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(cfg.UserProfiles) != 0 {
+			t.Fatalf("expected empty UserProfiles, got: %+v", cfg.UserProfiles)
+		}
+		if cfg.ToolAllowlist != nil {
+			t.Fatalf("expected nil ToolAllowlist (all tools), got: %+v", cfg.ToolAllowlist)
+		}
+	})
+
+	t.Run("tools 空配列は拒否（文言一致）", func(t *testing.T) {
+		doc := []byte(`{"profiles": {"dev": {"role_arn": "arn:aws:iam::111111111111:role/McpDev", "account_id": "111111111111"}}, "tools": []}`)
+		_, err := loadProfileConfigFromDocument(doc)
+		if err == nil {
+			t.Fatal("expected error")
+		}
+		want := `profile config document: "tools" must be omitted (= all tools) or non-empty`
+		if err.Error() != want {
+			t.Fatalf("error message mismatch:\n got: %q\nwant: %q", err.Error(), want)
+		}
+	})
+
+	t.Run("profiles 空オブジェクトは拒否（文言一致）", func(t *testing.T) {
+		doc := []byte(`{"profiles": {}}`)
+		_, err := loadProfileConfigFromDocument(doc)
+		if err == nil {
+			t.Fatal("expected error")
+		}
+		want := `profile config document: "profiles" is required and must be non-empty`
+		if err.Error() != want {
+			t.Fatalf("error message mismatch:\n got: %q\nwant: %q", err.Error(), want)
+		}
+	})
+
+	t.Run("profiles キーなしは拒否", func(t *testing.T) {
+		doc := []byte(`{"users": {"a@example.com": ["dev"]}}`)
+		_, err := loadProfileConfigFromDocument(doc)
+		if err == nil {
+			t.Fatal("expected error")
+		}
+	})
+
+	t.Run("不正 JSON は拒否", func(t *testing.T) {
+		_, err := loadProfileConfigFromDocument([]byte(`not a json`))
+		if err == nil {
+			t.Fatal("expected error")
+		}
+	})
+
+	t.Run("role_arn 不正は新文言で伝播", func(t *testing.T) {
+		doc := []byte(`{"profiles": {"dev": {"role_arn": "arn:aws:iam::111111111111:user/McpDev", "account_id": "111111111111"}}}`)
+		_, err := loadProfileConfigFromDocument(doc)
+		if err == nil {
+			t.Fatal("expected error")
+		}
+		if !strings.Contains(err.Error(), `profiles["dev"]`) {
+			t.Fatalf("expected env-independent wording, got: %v", err)
+		}
+	})
+
+	t.Run("account 不一致は新文言で伝播", func(t *testing.T) {
+		doc := []byte(`{"profiles": {"dev": {"role_arn": "arn:aws:iam::111111111111:role/McpDev", "account_id": "222222222222"}}}`)
+		_, err := loadProfileConfigFromDocument(doc)
+		if err == nil {
+			t.Fatal("expected error")
+		}
+		if !strings.Contains(err.Error(), `profiles["dev"]`) {
+			t.Fatalf("expected env-independent wording, got: %v", err)
+		}
+	})
+
+	t.Run("未知 profile 参照は新文言で伝播", func(t *testing.T) {
+		doc := []byte(`{"profiles": {"dev": {"role_arn": "arn:aws:iam::111111111111:role/McpDev", "account_id": "111111111111"}}, "users": {"a@example.com": ["nope"]}}`)
+		_, err := loadProfileConfigFromDocument(doc)
+		if err == nil {
+			t.Fatal("expected error")
+		}
+		if !strings.Contains(err.Error(), `users["a@example.com"]`) {
+			t.Fatalf("expected env-independent wording, got: %v", err)
+		}
+	})
+}
+
+// TestParseRoleARN_Wildcard: role path にワイルドカードを含む ARN を拒否する。
+func TestParseRoleARN_Wildcard(t *testing.T) {
+	t.Run("role/* は拒否", func(t *testing.T) {
+		_, err := parseRoleARN("arn:aws:iam::123456789012:role/*")
+		if err == nil {
+			t.Fatal("expected error")
+		}
+		if !strings.Contains(err.Error(), "must not contain wildcards") {
+			t.Fatalf("expected wildcard error, got: %v", err)
+		}
+	})
+
+	t.Run("path 中の * は拒否", func(t *testing.T) {
+		_, err := parseRoleARN("arn:aws:iam::123456789012:role/path/*name")
+		if err == nil {
+			t.Fatal("expected error")
+		}
+		if !strings.Contains(err.Error(), "must not contain wildcards") {
+			t.Fatalf("expected wildcard error, got: %v", err)
+		}
+	})
+
+	t.Run("正常な role path は回帰しない", func(t *testing.T) {
+		account, err := parseRoleARN("arn:aws:iam::123456789012:role/path/Name")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if account != "123456789012" {
+			t.Fatalf("unexpected account: %q", account)
 		}
 	})
 }
