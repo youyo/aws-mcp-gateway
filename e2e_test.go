@@ -3274,7 +3274,7 @@ func TestToolsListRewrite_SSEPassthrough(t *testing.T) {
 	}
 }
 
-// TestToolsListRewrite_Disabled: AWS_PROFILES 未設定時は Rewrite/ModifyResponse が
+// TestToolsListRewrite_Disabled: aws_profile 機能無効時は Rewrite/ModifyResponse が
 // 一切ヘッダー・ボディに触れないことを確認する（後方互換）。
 func TestToolsListRewrite_Disabled(t *testing.T) {
 	resetProfileCaches(t)

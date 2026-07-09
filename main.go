@@ -578,7 +578,7 @@ func buildProxy(target *url.URL, transport http.RoundTripper) http.Handler {
 			r.Out.Header.Set("Accept", "application/json, text/event-stream")
 			// Remove session cookies — they must not be forwarded to the upstream AWS MCP Server.
 			r.Out.Header.Del("Cookie")
-			// S5: tools/list を検出した場合（AWS_PROFILES 有効時のみ context に載る）は
+			// S5: tools/list を検出した場合（aws_profile 機能有効時のみ context に載る）は
 			// aws_profile schema 注入のため JSON 応答を強制する。
 			if _, ok := profileListRewriteFromContext(r.In.Context()); ok {
 				r.Out.Header.Set("Accept", "application/json")
@@ -973,9 +973,9 @@ func main() {
 	//     AWS 権限分離はランタイムロールの sts:AssumeRole 権限と allowlist で行う。
 	assumeRoleCfg := loadAssumeRoleConfig()
 
-	// aws_profile 機能（AWS_PROFILES / AWS_PROFILE_USERS / AWS_PROFILE_TOOLS）。
-	// 未設定なら Enabled=false で完全に後方互換。設定不正は起動失敗にする（fail-closed）。
-	profileCfg, perr := loadProfileConfig(os.Getenv("AWS_PROFILES"), os.Getenv("AWS_PROFILE_USERS"), os.Getenv("AWS_PROFILE_TOOLS"))
+	// aws_profile 機能（AWS_PROFILE_CONFIG_S3）。未設定なら Enabled=false で完全に無効化される（オプトイン）。
+	// 設定不正は起動失敗にする（fail-closed）。
+	profileCfg, perr := resolveProfileConfig(ctx, os.Getenv, newS3ProfileConfigClient, mcpRegion)
 	if perr != nil {
 		slog.Error("invalid aws_profile configuration", "error", perr.Error())
 		os.Exit(1)
@@ -1545,7 +1545,7 @@ func writeJSONRPCError(w http.ResponseWriter, id json.RawMessage, code int, mess
 	})
 }
 
-// handleProfileRequest は AWS_PROFILES 有効時に tools/call を横取りし、
+// handleProfileRequest は aws_profile 機能有効時に tools/call を横取りし、
 // fail-closed 判定 → 認可 → profile 専用 AssumeRole → strip → profile 専用 SigV4 transport で転送する。
 //
 // 戻り値 handled=true の場合はレスポンス送信済み（呼び出し元は return する）。
