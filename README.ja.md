@@ -67,9 +67,9 @@ AWS 認証情報は環境から自動解決されます（Lambda 実行ロール
 | `ASSUMEROLE_ALLOWED_ACCOUNTS` | AssumeRole を許可する AWS アカウント ID の一覧（カンマ区切り）。未設定の場合、`/mcp/assumerole/` へのすべてのリクエストは 403 を返す。 | none |
 | `ASSUMEROLE_ALLOWED_ROLE_NAMES` | AssumeRole を許可する IAM ロール名の一覧（カンマ区切り）。未設定の場合、`/mcp/assumerole/` へのすべてのリクエストは 403 を返す。 | none |
 | `ASSUMEROLE_MAX_CACHE_TTL` | AssumeRole クレデンシャルキャッシュの最大 TTL（例: `15m`、`30m`）。デフォルトは `55m`（STS 有効期限 1h - バッファ 5min）。短くするほど IdP revocation への追従が速くなるが STS 呼び出し頻度が増加する。 | `55m` |
-| `AWS_PROFILES` | JSON オブジェクト。profile 名 → `{role_arn, account_id, external_id?, description?}`。tool call 単位の `aws_profile` アカウント切替を有効化する。[アカウント切替: `aws_profile`](#アカウント切替-aws_profile推奨) 参照。 | none（機能無効） |
-| `AWS_PROFILE_USERS` | JSON オブジェクト。キー（`"sub:<subject>"`、email、または `"*"`）→ 許可 profile 名リスト。[アカウント切替: `aws_profile`](#アカウント切替-aws_profile推奨) 参照。 | none（全ユーザー拒否） |
-| `AWS_PROFILE_TOOLS` | `aws_profile` を注入する tool 名のカンマ区切り allowlist。[アカウント切替: `aws_profile`](#アカウント切替-aws_profile推奨) 参照。 | none（対象 tool なし） |
+| `AWS_PROFILE_CONFIG_S3` | `s3://<bucket>/<key>[?versionId=<id>]`。S3 上の JSON 設定ドキュメントを読み込み、tool call 単位の `aws_profile` アカウント切替を有効化する。[アカウント切替: `aws_profile`](#アカウント切替-aws_profile推奨) 参照。 | none（機能無効） |
+| `AWS_PROFILE_CONFIG_S3_REGION` | `AWS_PROFILE_CONFIG_S3` のオブジェクト取得に使うリージョン。[アカウント切替: `aws_profile`](#アカウント切替-aws_profile推奨) 参照。 | `AWS_REGION` → `AWS_MCP_REGION` |
+| `AWS_PROFILE_CONFIG_S3_BUCKET_OWNER` | S3 取得時に `ExpectedBucketOwner` として渡す 12 桁の AWS アカウント ID（誤バケット指定対策）。[アカウント切替: `aws_profile`](#アカウント切替-aws_profile推奨) 参照。 | none |
 
 > **注:** `AWS_MCP_REGION` は接続する MCP Server エンドポイントのリージョン（`us-east-1` または `eu-central-1`）を制御します。新リージョンが追加されたらこの変数を変更するだけで対応できます。`TARGET_AWS_REGION` は AWS 操作のデフォルトリージョンで、MCP Server のリージョンとは異なっていても構いません。
 
@@ -657,48 +657,104 @@ aws-mcp-gateway
 
 ## アカウント切替: `aws_profile`（推奨）
 
-単一の MCP クライアント接続から複数の AWS アカウント/ロールを切り替える推奨方式は、`AWS_PROFILES` を設定して有効化する `aws_profile` 引数方式です。下記のパスベース AssumeRole ルーティングと比較して、接続全体を URL パスで単一アカウント/ロールに固定するのではなく、tool call 単位で複数アカウントを呼び分けられ、ゲートウェイ側でユーザー単位の認可を強制できます。
+単一の MCP クライアント接続から複数の AWS アカウント/ロールを切り替える推奨方式は、`AWS_PROFILE_CONFIG_S3` に S3 上の JSON 設定ドキュメントを指定して有効化する `aws_profile` 引数方式です。下記のパスベース AssumeRole ルーティングと比較して、接続全体を URL パスで単一アカウント/ロールに固定するのではなく、tool call 単位で複数アカウントを呼び分けられ、ゲートウェイ側でユーザー単位の認可を強制できます。
 
-これは **opt-in** 機能です。`AWS_PROFILES` を設定すると、対象 tool（後述の `AWS_PROFILE_TOOLS`）の呼び出しで `aws_profile` が **必須**引数になります。未対応のまま呼び出す既存クライアントはエラーになるため、更新してから有効化してください。`AWS_PROFILES` を未設定にしておけば挙動は一切変わりません（完全な後方互換）。
+これは **opt-in** 機能です。`AWS_PROFILE_CONFIG_S3` を設定すると、対象 tool（設定ドキュメントの `tools` で指定）の呼び出しで `aws_profile` が **必須**引数になります。未対応のまま呼び出す既存クライアントはエラーになるため、更新してから有効化してください。`AWS_PROFILE_CONFIG_S3` を未設定にしておけば挙動は一切変わりません（完全な後方互換）。
+
+> **BREAKING CHANGE（v2.0.0）**: 以前の 3 環境変数方式（`AWS_PROFILES` / `AWS_PROFILE_USERS` / `AWS_PROFILE_TOOLS`）は、100+ profile 対応と Lambda 環境変数サイズ上限（4KB）回避のため廃止しました。これらの変数は本バージョンでは**エラーにならず黙って無視されます**。本機能は `AWS_PROFILE_CONFIG_S3` で設定してください。
 
 ### 動作の仕組み
 
-1. 管理者が名前付き profile（`AWS_PROFILES`）と、どのユーザーがどの profile を使えるか（`AWS_PROFILE_USERS`）を定義する。
-2. `tools/list` 応答では、対象 tool の `inputSchema` に `aws_profile` の enum property が注入される（クライアント向けの UX 補助であり、これ自体は認可境界ではない）。
-3. `tools/call` では、ゲートウェイが `arguments` から `aws_profile` を取り出し、`AWS_PROFILE_USERS` に基づき呼び出し元を認可し、その profile の `role_arn` に対して STS `AssumeRole` を実行し（`IAM_MODE` に関わらず常にゲートウェイ自身のランタイム認証情報から実行）、`arguments` から `aws_profile` を削除してから、AssumeRole で取得した認証情報で署名して転送する。
+1. 管理者が `profiles` / `users` / `tools` を1つに統合した JSON 設定ドキュメントを S3 に配置し、`AWS_PROFILE_CONFIG_S3` で指し示す（スキーマは後述）。
+2. コールドスタート時にゲートウェイがドキュメントを取得・検証する。欠落・不正な形式・スキーマ違反はいずれもゲートウェイの起動失敗となる（fail-closed）。設定の反映はコールドスタート時（Lambda 実行環境の再作成時）のみで、実行中のインスタンスには反映されない。
+3. `tools/list` 応答では、対象 tool の `inputSchema` に `aws_profile` の enum property が注入される（クライアント向けの UX 補助であり、これ自体は認可境界ではない）。
+4. `tools/call` では、ゲートウェイが `arguments` から `aws_profile` を取り出し、設定ドキュメントの `users` に基づき呼び出し元を認可し、その profile の `role_arn` に対して STS `AssumeRole` を実行し（`IAM_MODE` に関わらず常にゲートウェイ自身のランタイム認証情報から実行）、`arguments` から `aws_profile` を削除してから、AssumeRole で取得した認証情報で署名して転送する。
 
 ### 環境変数
 
 | 変数 | 説明 |
 |------|------|
-| `AWS_PROFILES` | JSON オブジェクト。profile 名 → `{"role_arn": "...", "account_id": "...", "external_id"?: "...", "description"?: "..."}`。設定すると機能が有効になる。`role_arn` は厳密な IAM Role ARN（`arn:<partition>:iam::<12桁account>:role/<path>`）である必要があり、その account が `account_id` と一致しない場合はゲートウェイが起動失敗する。 |
-| `AWS_PROFILE_USERS` | JSON オブジェクト。キー → 許可 profile 名リスト。キーは `"sub:<subject>"`、平文 email（大文字小文字を区別せず比較）、または未マッチ時の既定値としての `"*"` のいずれか。`sub:` キーは email キーより優先され、`sub:` または email の個別指定を持つユーザーには `"*"` のリストはマージされない。ここで参照する profile 名は `AWS_PROFILES` に存在しなければならず、存在しない場合はゲートウェイが起動失敗する。マッチしないユーザーは許可 profile ゼロ（deny by default）。 |
-| `AWS_PROFILE_TOOLS` | カンマ区切りの tool 名 allowlist。この tool のみが `aws_profile` の schema 注入・必須化の対象になる。未設定時は全 tool が対象。 |
+| `AWS_PROFILE_CONFIG_S3` | `s3://<bucket>/<key>[?versionId=<id>]`。本機能の唯一の設定入口。設定すると機能が有効になり、未設定なら機能全体が無効（オプトイン）。URI 不正・取得失敗・ドキュメント不正はいずれもゲートウェイの起動失敗（fail-closed）。 |
+| `AWS_PROFILE_CONFIG_S3_REGION` | 設定ドキュメントの取得に使うリージョン。解決順位: このenv → `AWS_REGION`（Lambda 実行リージョン）→ `AWS_MCP_REGION`。 |
+| `AWS_PROFILE_CONFIG_S3_BUCKET_OWNER` | 12 桁の AWS アカウント ID。指定時、S3 `GetObject` の `ExpectedBucketOwner` に渡され、誤バケット指定やバケット takeover を防ぐ。12 桁数字でない値は起動失敗。 |
 
-例:
+### 設定ドキュメントのスキーマ
 
-```json
-{
-  "dev": {"role_arn": "arn:aws:iam::111111111111:role/McpDev", "account_id": "111111111111"},
-  "prod": {"role_arn": "arn:aws:iam::222222222222:role/McpProd", "account_id": "222222222222", "external_id": "shared-secret"}
-}
-```
+S3 オブジェクトは以下の単一 JSON ドキュメントです。
 
 ```json
 {
-  "sub:1234567890": ["prod"],
-  "alice@example.com": ["dev"],
-  "*": []
+  "profiles": {
+    "dev": {"role_arn": "arn:aws:iam::111111111111:role/McpDev", "account_id": "111111111111"},
+    "prod": {"role_arn": "arn:aws:iam::222222222222:role/McpProd", "account_id": "222222222222", "external_id": "shared-secret", "description": "Production account"}
+  },
+  "users": {
+    "sub:1234567890": ["prod"],
+    "alice@example.com": ["dev"],
+    "*": []
+  },
+  "tools": ["call_aws"]
 }
 ```
+
+| フィールド | 必須 | 説明 |
+|---|---|---|
+| `profiles` | **必須**（非空） | profile 名 → `{"role_arn": string, "account_id": string, "external_id"?: string, "description"?: string}`。`role_arn` は厳密な IAM Role ARN（`arn:<partition>:iam::<12桁account>:role/<path>`、ワイルドカード不可）である必要があり、その account が `account_id` と一致しない場合はゲートウェイが起動失敗する。 |
+| `users` | 任意（省略時は全ユーザー拒否） | キー → 許可 profile 名リスト。キーは `"sub:<subject>"`、平文 email（大文字小文字を区別せず比較）、または未マッチ時の既定値としての `"*"` のいずれか。`sub:` キーは email キーより優先され、`sub:` または email の個別指定を持つユーザーには `"*"` のリストはマージされない。ここで参照する profile 名は `profiles` に存在しなければならず、存在しない場合はゲートウェイが起動失敗する。`users` を省略した場合、または誰にもマッチしない場合は許可 profile ゼロ（deny by default）。 |
+| `tools` | 任意（省略時は全 tool 対象） | 対象 tool 名の配列。この tool のみが `aws_profile` の schema 注入・必須化の対象になる。省略時は全 tool が対象。明示的な空配列 `[]` は意図の取り違え防止のため起動失敗として拒否される。 |
+
+### 取得動作
+
+- S3 `GetObject` はタイムアウト 10 秒、AWS SDK 標準のリトライ（最大 3 回）に従う。
+- オブジェクトサイズ上限は 1 MiB。超過時はエラー。
+- `AWS_PROFILE_CONFIG_S3` の URI に `?versionId=<id>` を付けることで S3 バージョニングによる pin が可能。
+- 設定はコールドスタートごとに 1 回だけ読み込まれる。ドキュメントの新バージョンを公開しても、既に起動しているインスタンスには反映されない。
+
+### セキュリティ推奨事項
+
+- S3 バケットのバージョニングを有効化し、既知の安全な `versionId` への pin・rollback ができるようにする。
+- バケットポリシーで、設定ドキュメントへの書き込みを許可する IAM プリンシパルを限定する（例）。
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "AllowConfigWriteFromAdminRoleOnly",
+      "Effect": "Allow",
+      "Principal": {"AWS": "arn:aws:iam::111111111111:role/ProfileConfigAdmin"},
+      "Action": ["s3:PutObject"],
+      "Resource": "arn:aws:s3:::your-config-bucket/profile-config.json"
+    },
+    {
+      "Sid": "DenyAllOtherWrites",
+      "Effect": "Deny",
+      "NotPrincipal": {"AWS": "arn:aws:iam::111111111111:role/ProfileConfigAdmin"},
+      "Action": ["s3:PutObject", "s3:DeleteObject"],
+      "Resource": "arn:aws:s3:::your-config-bucket/profile-config.json"
+    }
+  ]
+}
+```
+
+- バケット誤指定やバケット takeover 対策として `AWS_PROFILE_CONFIG_S3_BUCKET_OWNER` の設定を推奨する。
+- アップロード前に preflight 検証を行う（例）。
+
+```bash
+jq empty profile-config.json  # 構文チェック
+AWS_PROFILE_CONFIG_S3=s3://your-config-bucket/profile-config.json go run . # ステージング先で起動確認
+```
+
+- S3 Object Lock は任意であり必須ではない。
 
 ### エラーと動作上の注意
 
 - エラーは HTTP 200 上の JSON-RPC error として返る（profile 未指定・不明・権限なしは `-32602`、AssumeRole 失敗は `-32000`）。不明 profile と権限なしは**同一のエラー文言**を返す（profile の存在情報をクライアントに漏らさないため）。
-- `AWS_PROFILES` が有効な場合、`tasks/*` メソッドは明示的に拒否される（profile credential と非同期タスクの binding は未対応）。
+- `aws_profile` 機能が有効な場合、`tasks/*` メソッドは明示的に拒否される（profile credential と非同期タスクの binding は未対応）。
 - GET SSE ストリームは `aws_profile` credential を一切保持しない。対象は POST の `tools/call` 単位のみ。profile を `Mcp-Session-Id` に紐付けてセッション単位で固定する拡張は将来的な検討事項であり、現時点では未実装。
 - 認可はゲートウェイ手前の認証層（[セキュリティ考慮事項](#セキュリティ考慮事項)参照）が検証済みの呼び出し元 identity（email/sub）に基づいて判定される。ゲートウェイ自身が identity を再検証するわけではない。
 - 監査ログには `profile_call_accepted` / `profile_call_denied` / `profile_assume_role_failed` / `profile_call_upstream_status` の各イベントが記録される（[監査トレーサビリティ](#監査トレーサビリティ)参照）。
+- **既知の制約**: 100+ profile 環境では、`tools/list` に注入される `aws_profile` の enum が profile 数に比例して肥大化する。これは別途管理される課題であり、本節で説明した S3 設定読込とは独立した制約である。
 
 信頼モデル・fail-closed 仕様・キャッシュ等の詳細設計は [`docs/specs/aws-profile-ux-spec.md`](docs/specs/aws-profile-ux-spec.md) を参照。
 

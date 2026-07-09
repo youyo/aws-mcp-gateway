@@ -1,9 +1,10 @@
-// profile.go: aws_profile 機能（AWS_PROFILES / AWS_PROFILE_USERS / AWS_PROFILE_TOOLS）の
+// profile.go: aws_profile 機能（S3 上の単一設定ドキュメント AWS_PROFILE_CONFIG_S3）の
 // 設定ロード・認可判定・MCP リクエスト解釈・tools/list schema 加工を担う純関数群。
 //
 // 設計方針（plan.json の design 節を正とする）:
-//   - AWS_PROFILES 未設定なら Enabled=false で完全に後方互換（既存動作を一切変更しない）。
-//   - Role ARN はサーバー設定（AWS_PROFILES）からのみ解決し、クライアント入力からは受けない。
+//   - 設定は S3 の 1 つの JSON ドキュメント（profiles / users / tools）に一本化する。
+//   - profiles が非空のときのみ Enabled=true。空文字列（未取得）は Enabled=false で無効。
+//   - Role ARN はサーバー設定（設定ドキュメント）からのみ解決し、クライアント入力からは受けない。
 //   - 認可は deny-by-default。マッチしないユーザーは許可 profile ゼロ。
 //   - 不明 profile と権限なしはクライアント向けに同一文言（存在情報を漏らさない）。
 package main
@@ -13,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"regexp"
 	"strings"
 	"sync"
@@ -22,7 +24,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/credentials/stscreds"
 )
 
-// profileDef は AWS_PROFILES の 1 エントリ（profile 名 → 定義）。
+// profileDef は profiles の 1 エントリ（profile 名 → 定義）。
 type profileDef struct {
 	RoleARN     string `json:"role_arn"`
 	AccountID   string `json:"account_id"`
@@ -30,7 +32,7 @@ type profileDef struct {
 	Description string `json:"description,omitempty"`
 }
 
-// profileConfig は AWS_PROFILES / AWS_PROFILE_USERS / AWS_PROFILE_TOOLS をパースした結果。
+// profileConfig は設定ドキュメント（profiles / users / tools）をパースした結果。
 type profileConfig struct {
 	Enabled bool
 	// Profiles は profile 名 → profileDef。
@@ -53,11 +55,107 @@ func parseRoleARN(arn string) (accountID string, err error) {
 	if m == nil {
 		return "", fmt.Errorf("invalid role_arn (must be arn:<partition>:iam::<12-digit-account>:role/<path>): %q", arn)
 	}
+	if strings.Contains(m[3], "*") {
+		return "", fmt.Errorf("role_arn must not contain wildcards: %q", arn)
+	}
 	return m[2], nil
 }
 
-// loadProfileConfig は AWS_PROFILES / AWS_PROFILE_USERS / AWS_PROFILE_TOOLS の JSON/CSV 文字列を
-// パース・厳密検証し profileConfig を返す。空文字列（未設定）は disabled として扱う。
+// s3BucketPattern は S3 バケット名（3-63 文字・小文字英数とハイフン/ドット）を検証する。
+var s3BucketPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`)
+
+// parseS3URI は s3://<bucket>/<key>[?versionId=<id>] を厳密にパースする。
+// versionId は唯一許容するクエリパラメータで、指定時は非空値でなければならない。
+// 他スキーム・bucket 名不正・key 空・key 内 ".." セグメント・不正クエリはすべて拒否する。
+func parseS3URI(uri string) (bucket, key, versionId string, err error) {
+	invalid := func() (string, string, string, error) {
+		return "", "", "", fmt.Errorf("invalid AWS_PROFILE_CONFIG_S3 (must be s3://<bucket>/<key>[?versionId=...]): %q", uri)
+	}
+
+	u, perr := url.Parse(uri)
+	if perr != nil || u.Scheme != "s3" || u.Fragment != "" {
+		return invalid()
+	}
+	bucket = u.Host
+	if !s3BucketPattern.MatchString(bucket) {
+		return invalid()
+	}
+	key = strings.TrimPrefix(u.Path, "/")
+	if key == "" {
+		return invalid()
+	}
+	for _, seg := range strings.Split(key, "/") {
+		if seg == ".." {
+			return invalid()
+		}
+	}
+	if u.RawQuery != "" {
+		q := u.Query()
+		vals, ok := q["versionId"]
+		if len(q) != 1 || !ok || len(vals) != 1 || vals[0] == "" {
+			return invalid()
+		}
+		versionId = vals[0]
+	}
+	return bucket, key, versionId, nil
+}
+
+// profileConfigDocument は S3 上の設定ドキュメントの最上位スキーマ。
+// Tools は省略（nil=全 tool 対象）と明示指定を区別するためポインタで受ける。
+type profileConfigDocument struct {
+	Profiles json.RawMessage `json:"profiles"`
+	Users    json.RawMessage `json:"users"`
+	Tools    *[]string       `json:"tools"`
+}
+
+// loadProfileConfigFromDocument は S3 設定ドキュメント（JSON バイト列）を検証し profileConfig を返す。
+// profiles は必須・非空。tools は省略（=全 tool）か非空でなければならない。
+// 実際の profile/user/tool 検証は loadProfileConfig へ委譲する。
+func loadProfileConfigFromDocument(doc []byte) (profileConfig, error) {
+	var d profileConfigDocument
+	if err := json.Unmarshal(doc, &d); err != nil {
+		return profileConfig{}, fmt.Errorf("invalid profile config document JSON: %w", err)
+	}
+
+	requiredErr := errors.New(`profile config document: "profiles" is required and must be non-empty`)
+	if len(d.Profiles) == 0 {
+		return profileConfig{}, requiredErr
+	}
+	var profilesMap map[string]json.RawMessage
+	if err := json.Unmarshal(d.Profiles, &profilesMap); err == nil && len(profilesMap) == 0 {
+		return profileConfig{}, requiredErr
+	}
+
+	if d.Tools != nil {
+		if len(*d.Tools) == 0 {
+			return profileConfig{}, errors.New(`profile config document: "tools" must be omitted (= all tools) or non-empty`)
+		}
+		for _, name := range *d.Tools {
+			trimmed := strings.TrimSpace(name)
+			if trimmed == "" {
+				return profileConfig{}, errors.New(`profile config document: "tools" entries must not be empty or whitespace`)
+			}
+			if strings.Contains(trimmed, ",") {
+				return profileConfig{}, fmt.Errorf(`profile config document: "tools" entry %q must not contain a comma`, name)
+			}
+		}
+	}
+
+	usersJSON := ""
+	if len(d.Users) > 0 {
+		usersJSON = string(d.Users)
+	}
+	toolsCSV := ""
+	if d.Tools != nil {
+		toolsCSV = strings.Join(*d.Tools, ",")
+	}
+
+	return loadProfileConfig(string(d.Profiles), usersJSON, toolsCSV)
+}
+
+// loadProfileConfig は設定ドキュメント由来の profiles/users/tools 文字列（JSON/CSV）を
+// パース・厳密検証し profileConfig を返す。profiles が空文字列なら disabled として扱う。
+// 設定ドキュメント（loadProfileConfigFromDocument）経由で呼ばれる。
 //
 // 検証内容:
 //   - profilesJSON が不正 JSON、または role_arn が IAM Role ARN 形式でない → エラー
@@ -68,26 +166,26 @@ func loadProfileConfig(profilesJSON, usersJSON, toolsCSV string) (profileConfig,
 	cfg := profileConfig{}
 
 	if strings.TrimSpace(profilesJSON) == "" {
-		// AWS_PROFILES 未設定 = 機能無効。他の変数は無視する（後方互換）。
+		// profiles 未取得 = 機能無効。
 		return cfg, nil
 	}
 
 	var rawProfiles map[string]profileDef
 	if err := json.Unmarshal([]byte(profilesJSON), &rawProfiles); err != nil {
-		return profileConfig{}, fmt.Errorf("invalid AWS_PROFILES JSON: %w", err)
+		return profileConfig{}, fmt.Errorf("invalid profiles JSON: %w", err)
 	}
 
 	profiles := make(map[string]profileDef, len(rawProfiles))
 	for name, def := range rawProfiles {
 		if strings.TrimSpace(def.AccountID) == "" {
-			return profileConfig{}, fmt.Errorf("AWS_PROFILES[%q]: account_id is required", name)
+			return profileConfig{}, fmt.Errorf("profiles[%q]: account_id is required", name)
 		}
 		arnAccount, err := parseRoleARN(def.RoleARN)
 		if err != nil {
-			return profileConfig{}, fmt.Errorf("AWS_PROFILES[%q]: %w", name, err)
+			return profileConfig{}, fmt.Errorf("profiles[%q]: %w", name, err)
 		}
 		if arnAccount != def.AccountID {
-			return profileConfig{}, fmt.Errorf("AWS_PROFILES[%q]: account_id %q does not match role_arn account %q", name, def.AccountID, arnAccount)
+			return profileConfig{}, fmt.Errorf("profiles[%q]: account_id %q does not match role_arn account %q", name, def.AccountID, arnAccount)
 		}
 		profiles[name] = def
 	}
@@ -96,13 +194,13 @@ func loadProfileConfig(profilesJSON, usersJSON, toolsCSV string) (profileConfig,
 	if strings.TrimSpace(usersJSON) != "" {
 		var rawUsers map[string][]string
 		if err := json.Unmarshal([]byte(usersJSON), &rawUsers); err != nil {
-			return profileConfig{}, fmt.Errorf("invalid AWS_PROFILE_USERS JSON: %w", err)
+			return profileConfig{}, fmt.Errorf("invalid users JSON: %w", err)
 		}
 		for key, names := range rawUsers {
 			normalizedKey := normalizeUserKey(key)
 			for _, name := range names {
 				if _, ok := profiles[name]; !ok {
-					return profileConfig{}, fmt.Errorf("AWS_PROFILE_USERS[%q]: unknown profile %q", key, name)
+					return profileConfig{}, fmt.Errorf("users[%q]: unknown profile %q", key, name)
 				}
 			}
 			userProfiles[normalizedKey] = names
@@ -124,7 +222,7 @@ func loadProfileConfig(profilesJSON, usersJSON, toolsCSV string) (profileConfig,
 	return cfg, nil
 }
 
-// normalizeUserKey は AWS_PROFILE_USERS のキーを正規化する。
+// normalizeUserKey は users のキーを正規化する。
 // "sub:<subject>" と "*" はそのまま、email は小文字化する。
 func normalizeUserKey(key string) string {
 	if key == "*" || strings.HasPrefix(key, "sub:") {
@@ -194,7 +292,7 @@ func contextWithProfileListRewrite(ctx context.Context, info profileListRewriteI
 }
 
 // profileListRewriteFromContext は contextWithProfileListRewrite で載せた情報を取り出す。
-// 載っていない場合（AWS_PROFILES 無効・tools/list 以外）は ok=false。
+// 載っていない場合（profile 機能無効・tools/list 以外）は ok=false。
 func profileListRewriteFromContext(ctx context.Context) (profileListRewriteInfo, bool) {
 	v, ok := ctx.Value(ctxKeyProfileListRewrite{}).(profileListRewriteInfo)
 	return v, ok
@@ -390,7 +488,7 @@ func parseMCPRequest(body []byte, profilesEnabled bool) mcpParseResult {
 	}
 
 	if strings.HasPrefix(rpc.Method, "tasks/") {
-		return mcpParseResult{Verdict: verdictReject, ID: rpc.ID, Reason: "tasks/ methods are not supported when AWS_PROFILES is enabled"}
+		return mcpParseResult{Verdict: verdictReject, ID: rpc.ID, Reason: "tasks/ methods are not supported when aws_profile is enabled"}
 	}
 
 	if rpc.Method == "tools/list" {
